@@ -47,18 +47,6 @@ HOSTS = {"int8": gemm_a8w8_int8_4wave, "a6w6": gemm_a6w6_4wave_host}
 GEMMS = tuple(HOSTS)
 # A CU mask can leave workgroups of the persistent kernel without a CU.
 _CU_MASK_ENV = ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK")
-# The values of MORI_ENABLE_SDMA that MORI reads as off.
-_SDMA_OFF = ("", "0", "false", "no", "off")
-
-
-class _DeviceBytes:
-    def __init__(self, ptr, nbytes):
-        self.__cuda_array_interface__ = {
-            "shape": (nbytes,),
-            "typestr": "|u1",
-            "data": (ptr, False),
-            "version": 3,
-        }
 
 
 def _resolve_profile(profile):
@@ -112,12 +100,11 @@ def pre_attention_monokernel_unsupported(
     masked = [name for name in _CU_MASK_ENV if os.environ.get(name)]
     if masked:
         return f"a CU mask is set ({', '.join(masked)}): residency is unknown"
-    sdma = os.environ.get("MORI_ENABLE_SDMA")
-    if sdma is not None and sdma.strip().lower() in _SDMA_OFF:
-        return (
-            f"MORI_ENABLE_SDMA={sdma!r} gives the communicator no SDMA queue, so the "
-            "session's puts would move no bytes"
-        )
+    from ..communication import sdma_env_refusal
+
+    refusal = sdma_env_refusal()
+    if refusal is not None:
+        return refusal
     if heads % world_size:
         return f"{heads} heads do not split over {world_size} ranks"
     host = HOSTS[gemm]
@@ -202,10 +189,8 @@ class PreAttentionMonokernel:
         valid_kv_len=None,
         softmax_scale=None,
     ):
-        from ..communication import _mori, _mori_env
+        from ..communication import SdmaWindow
         from .kernels.pre_attention_monokernel_hooks import FACTORS, Plan, make_hooks
-
-        Communicator, CCODevCommRequirements, GDA_CONNECTION_NONE = _mori()
 
         self.profile = _resolve_profile(profile)
         if not isinstance(prep, PrepSpec):
@@ -259,53 +244,22 @@ class PreAttentionMonokernel:
                 f"ranks disagree on the monokernel configuration: {configs}"
             )
 
-        uid = [Communicator.get_unique_id() if rank == 0 else None]
-        dist.broadcast_object_list(uid, src=dist.get_global_rank(group, 0), group=group)
+        self.sdma = None
         # A construction that fails from here on releases this rank's communicator
         # alone: the other ranks may be waiting in the barrier at the end.
         try:
-            # MORI builds the SDMA queues at communicator creation. Enabling SDMA
-            # process-wide would also make MORI shmem (the A2A op) take queues and
-            # exhaust them.
-            with _mori_env():
-                per_rank_vmm = max(1 << 30, -(-plan.window_bytes // (1 << 30)) << 30)
-                self.comm = Communicator.init(
-                    world_size, rank, uid[0], per_rank_vmm=per_rank_vmm
-                )
-                self.mem = self.comm.alloc_mem(plan.window_bytes)
-                self.win = self.comm.register_window(self.mem.ptr, self.mem.size)
-                reqs = CCODevCommRequirements()
-                reqs.gda_connection_type = GDA_CONNECTION_NONE
-                reqs.gda_signal_count = 0
-                reqs.gda_counter_count = 0
-                reqs.sdma_queue_count = 1
-                self.dev_comm = self.comm.create_dev_comm(reqs)
-            # Only MORI versions that report the queue count are checked here; with
-            # the others, the eligibility check refuses MORI_ENABLE_SDMA off.
-            if getattr(self.dev_comm, "sdma_num_queue", None) == 0:
-                raise ValueError(
-                    "pre-attention monokernel: the communicator has no SDMA queue, so "
-                    "the session's puts would move no bytes"
-                )
-            if self.dev_comm.lsa_size != world_size:
-                raise ValueError(
-                    f"pre-attention monokernel: the group must be on one node; MORI "
-                    f"reaches {self.dev_comm.lsa_size} of its {world_size} ranks by "
-                    f"load/store"
-                )
-            self.bytes = torch.as_tensor(
-                _DeviceBytes(self.win.local_ptr, plan.window_bytes), device=self.device
+            self.sdma = SdmaWindow(
+                group=group,
+                rank=rank,
+                world_size=world_size,
+                nbytes=plan.window_bytes,
+                owner="pre-attention monokernel",
             )
-            self.bytes.zero_()
-
+            self.bytes = self.sdma.bytes
             # Each receive buffer is a tensor of its own, as the A2A op's are: consumers
             # address a packed buffer from the start of its storage. One set per call
             # parity.
-            def buffer(offset, nbytes):
-                return torch.as_tensor(
-                    _DeviceBytes(self.win.local_ptr + offset, nbytes),
-                    device=self.device,
-                )
+            buffer = self.sdma.buffer
 
             self._payloads = [
                 [
@@ -390,7 +344,7 @@ class PreAttentionMonokernel:
             else:
                 self.launch = kernels.compile_int8_gemm_4w(K=K, **host)
             torch.cuda.synchronize()
-            self.comm.barrier()
+            self.sdma.barrier()
         except BaseException:
             self._release()
             raise
@@ -486,8 +440,8 @@ class PreAttentionMonokernel:
             self.planar.data_ptr(),
             self.partials.data_ptr(),
             self.staging.data_ptr(),
-            self.dev_comm.ptr,
-            self.win.handle,
+            self.sdma.dev_comm.ptr,
+            self.sdma.win.handle,
             self.generation,
             rows,
             n,
@@ -560,26 +514,19 @@ class PreAttentionMonokernel:
     def close(self):
         """Collective: every rank calls it after its last call. The session is unusable
         after it; a second call does nothing."""
-        comm = getattr(self, "comm", None)
-        if comm is None:
-            return
-        torch.cuda.synchronize()
-        comm.barrier()
-        self._release()
+        sdma = getattr(self, "sdma", None)
+        if sdma is not None:
+            sdma.close()
 
     def _release(self):
         """This rank's communicator and what it holds, without meeting the other ranks."""
-        comm = getattr(self, "comm", None)
-        if comm is None:
-            return
-        self.comm = None
-        dev_comm = getattr(self, "dev_comm", None)
-        if dev_comm is not None:
-            dev_comm.close()
-        comm.destroy()
+        sdma = getattr(self, "sdma", None)
+        if sdma is not None:
+            sdma.release()
 
     def __del__(self):
-        if getattr(self, "comm", None) is not None:
+        sdma = getattr(self, "sdma", None)
+        if sdma is not None and sdma.comm is not None:
             warnings.warn(
                 "PreAttentionMonokernel was not closed; its communicator, window and SDMA "
                 "queue leak. Call close() on every rank.",
