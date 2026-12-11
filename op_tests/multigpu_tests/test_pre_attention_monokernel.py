@@ -3,15 +3,17 @@
 
 """Multi-rank correctness and timing for the pre-attention monokernel.
 
-One row per (world_size, profile, rows, heads, K, prep, gemm). Every row checks, on every
-rank and for two consecutive calls (both receive-buffer parities; with --wrap, the two calls
-that take a set of counters across their 32-bit wrap):
+One row per (world_size, profile, rows, heads, K, prep, gemm, hadamard), hadamard being the
+Q/K Hadamard of the prep: the profile's, or on for a profile without one (int8-e4m3). Every
+row checks, on every rank and for two consecutive calls (both receive-buffer parities; with
+--wrap, the two calls that take a set of counters across their 32-bit wrap):
   - the fused projections against the host GEMM's standalone prep and maxima GEMMs, bit for
     bit;
   - Q's and K's row factors (the prep's row-factor op) against PyTorch;
   - every role's received payload and scale bytes against AttentionA2AIntraNodeOp's packed
     push of the same projections, bit for bit;
-then times one call. Before the worlds run, MORI_ENABLE_SDMA off must be refused.
+then times one call. Before the worlds run, MORI_ENABLE_SDMA off must be refused, and so
+must a prep without the Hadamard of a profile that has one.
 
 A world reruns, up to three times, when no rank reports an error and every rank that died
 by a signal was bootstrapping MORI (its shmem or a session's communicator), as in MORI's
@@ -48,15 +50,15 @@ ATTEMPTS = 3
 _CTX = SimpleNamespace()
 
 
-def _prep(name, profile):
+def _prep(name, hadamard):
     from aiter.ops.flydsl.pre_attention_monokernel import PrepSpec
 
     if name == "wan":
-        return PrepSpec("rms_across_heads", "interleaved", True, profile.hadamard, EPS)
+        return PrepSpec("rms_across_heads", "interleaved", True, hadamard, EPS)
     if name == "per_head":
-        return PrepSpec("rms_per_head", "rotate_half", True, profile.hadamard, EPS)
+        return PrepSpec("rms_per_head", "rotate_half", True, hadamard, EPS)
     if name == "flux3":
-        return PrepSpec("rms_per_head", "interleaved", False, profile.hadamard, EPS)
+        return PrepSpec("rms_per_head", "interleaved", False, hadamard, EPS)
     raise ValueError(f"unknown prep {name!r}")
 
 
@@ -85,7 +87,7 @@ def _exact(actual, expected, label):
         raise AssertionError(f"{label}: mismatch")
 
 
-def _build(profile_name, rows, heads, K, prep_name, gemm):
+def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
     """The monokernel, its reference and a timed call for one case on this rank."""
     import flydsl.expr as fx
 
@@ -102,7 +104,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm):
 
     rank, world, device = _CTX.rank, _CTX.world_size, _CTX.device
     profile = attention_a2a_profile(profile_name)
-    prep = _prep(prep_name, profile)
+    prep = _prep(prep_name, hadamard)
     R = heads * HEAD_DIM
     seq_full = rows * world
     valid_kv_len = seq_full - KV_TRIM if profile.direct_kv_output else None
@@ -301,14 +303,19 @@ def _before_wrap(mono, counters):
 
 
 @benchmark()
-def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, wrap):
-    label = f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm} wrap={wrap}"
+def test_monokernel(world_size, profile, rows, heads, K, prep, gemm, hadamard, wrap):
+    label = (
+        f"{profile} rows={rows} heads={heads} K={K} {prep} {gemm} "
+        f"hadamard={hadamard} wrap={wrap}"
+    )
     mono = None
     for step in ("call 1", "call 2"):
         failure = None
         try:
             if mono is None:
-                mono, call, check = _build(profile, rows, heads, K, prep, gemm)
+                mono, call, check = _build(
+                    profile, rows, heads, K, prep, gemm, hadamard
+                )
                 if wrap is not None:
                     _before_wrap(mono, wrap)
             check(step)
@@ -457,6 +464,29 @@ def _check_sdma_refusal():
             os.environ["MORI_ENABLE_SDMA"] = saved
 
 
+def _check_hadamard_refusal():
+    """A prep may add the Q/K Hadamard to a profile without one, not drop a profile's."""
+    from aiter.ops.flydsl.pre_attention_monokernel import (
+        pre_attention_monokernel_unsupported,
+    )
+
+    def reason(profile, hadamard):
+        return pre_attention_monokernel_unsupported(
+            world_size=2,
+            rows=1024,
+            K=2048,
+            heads=16,
+            profile=profile,
+            gemm="int8",
+            prep=_prep("wan", hadamard),
+        )
+
+    added = reason("int8-e4m3", True)
+    assert added is None, added
+    dropped = reason("e4m3-e4m3", False)
+    assert dropped is not None and "Hadamard" in dropped, dropped
+
+
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -516,6 +546,15 @@ def main():
         help="host GEMM: int8 (INT8 4-wave) or a6w6 (MXFP6 A6W6 4-wave)",
     )
     parser.add_argument(
+        "--hadamards",
+        type=str,
+        nargs="*",
+        choices=("profile", "on"),
+        default=["profile", "on"],
+        help="Q/K Hadamard of the prep: the profile's (profile) or on (on), which "
+        "differ on a profile without one (int8-e4m3)",
+    )
+    parser.add_argument(
         "--wrap",
         choices=("blocks", "workgroups"),
         default=None,
@@ -527,14 +566,24 @@ def main():
         aiter.logger.warning("the pre-attention monokernel needs gfx950; skipping")
         return 0
     _check_sdma_refusal()
+    _check_hadamard_refusal()
+    from aiter.ops.flydsl.attention_a2a_profiles import attention_a2a_profile
+
+    hadamards = {
+        name: sorted(
+            {attention_a2a_profile(name).hadamard or h == "on" for h in args.hadamards}
+        )
+        for name in args.profiles
+    }
     shapes = [tuple(int(v) for v in shape.split(",")) for shape in args.shapes]
     rows = []
     for world_size in args.world_sizes:
         cases = [
-            (profile, m, heads, k, prep, gemm, args.wrap)
+            (profile, m, heads, k, prep, gemm, hadamard, args.wrap)
             for (m, heads, k), profile, prep, gemm in itertools.product(
                 shapes, args.profiles, args.preps, args.gemms
             )
+            for hadamard in hadamards[profile]
         ]
         rows += _run_world(world_size, cases)
     df = pd.DataFrame(rows)
