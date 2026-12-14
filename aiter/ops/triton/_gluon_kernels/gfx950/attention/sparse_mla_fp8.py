@@ -671,34 +671,6 @@ class Program:
         return (q_dot, qr_dot), gl.convert_layout(s, cfg.ROW_L)
 
     @gluon.jit
-    def rot_fp8(
-        self, x, C0: gl.constexpr, NC: gl.constexpr, layout: gl.constexpr, rs,
-        cs_base, inv_scale,
-    ):  # fmt: skip
-        """fp32 columns C0 .. C0 + NC of raw q (x, in layout): the head's RMS scale
-        rs, GPT-J RoPE on columns >= 448 (the pair partner is a second load of
-        column ^ 1), then * inv_scale, saturated and cast to e4m3. Same math as
-        fusedDeepseekV4FullCacheKernel's Q store."""
-        BLOCK_H: gl.constexpr = self.cfg.BLOCK_H
-        BLOCK_M: gl.constexpr = self.cfg.BLOCK_M
-        x = x * rs[:, None]
-        if C0 + NC > NOPE:
-            hq = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, layout))
-            cq = gl.arange(0, NC, layout=gl.SliceLayout(0, layout))
-            rope_col = (C0 + cq) >= NOPE
-            off = hq[:, None] * self.q_stride + (cq ^ 1)[None, :]
-            pm = (hq < BLOCK_H)[:, None] & rope_col[None, :]
-            xp = gl.amd.cdna4.buffer_load(self.q_ptr + C0, off, mask=pm).to(gl.float32)
-            xp = xp * rs[:, None]
-            j = (C0 + cq - NOPE) >> 1
-            cosv = gl.load(cs_base + j, mask=rope_col, other=1.0)
-            sinv = gl.load(cs_base + ROPE_HALF + j, mask=rope_col, other=0.0)
-            sinv = gl.where((cq & 1) == 0, -sinv, sinv)
-            x = rope_fma(x, xp, cosv, sinv)
-        v = gl.minimum(gl.maximum(x * inv_scale, -E4M3_MAX), E4M3_MAX)
-        return v.to(gl.float8e4nv)
-
-    @gluon.jit
     def rope_cs(
         self, C0: gl.constexpr, NC: gl.constexpr, layout: gl.constexpr, cs_base
     ):
@@ -713,9 +685,9 @@ class Program:
 
     @gluon.jit
     def qraw_issue(self, pos_ptr, cs_ptr, cs_stride):
-        """Issue every global load q's fp8 operands need (raw q, the RoPE pair
-        partners, cos / sin), consuming none, so the caller can start the first
-        KV gather before the wait."""
+        """Issue every global load q's fp8 operands need (raw q, cos / sin),
+        consuming none, so the caller can start the first KV gather before the
+        wait. The RoPE pair partners come from registers (swap_pairs)."""
         cfg = self.cfg
         gl.static_assert(cfg.ROPE_TAIL == 0, "raw q needs the rope-free geometry")
         q_op: gl.constexpr = gl.DotOperandLayout(0, cfg.QK_MFMA, 16)
@@ -753,53 +725,6 @@ class Program:
             x = xr[0].to(gl.float32)
             r = rope_fma(x, swap_pairs(x, q_op), xr[1], xr[2])
             q_dot = quant_e4m3(r, inv_scale)
-            qr_dot = q_dot
-        return q_dot, qr_dot
-
-    @gluon.jit
-    def q_raw_norm(self, pos_ptr, cs_ptr, cs_stride: gl.constexpr, inv_scale, eps):
-        """q_fp8's operands from raw wq_b output (bf16, head-major) with the
-        per-head RMS norm: norm, RoPE of the last 64 dims, fp8 cast with the static
-        per-tensor scale 1 / inv_scale. The reduction needs a row layout, so this
-        goes through convert_layout (LDS scratch aliasing the ring) and runs before
-        the ring is live. ROPE_TAIL == 0 only (RoPE inside the 512)."""
-        cfg = self.cfg
-        gl.static_assert(cfg.ROPE_TAIL == 0, "raw q needs the rope-free geometry")
-        q_op: gl.constexpr = gl.DotOperandLayout(0, cfg.QK_MFMA, 16)
-        pos = gl.load(pos_ptr + self.row)
-        cs_base = cs_ptr + pos * cs_stride
-        if cfg.WHOLE_ROWS:
-            ql: gl.constexpr = gl.BlockedLayout(
-                [1, 8], [4, 16], [cfg.NUM_WARPS, 1], [1, 0]
-            )
-            x0 = self.load_q(0, 128, ql).to(gl.float32)
-            x1 = self.load_q(128, 128, ql).to(gl.float32)
-            x2 = self.load_q(256, 128, ql).to(gl.float32)
-            x3 = self.load_q(384, 128, ql).to(gl.float32)
-            ss = gl.sum(x0 * x0, axis=1) + gl.sum(x1 * x1, axis=1)
-            ss = ss + gl.sum(x2 * x2, axis=1) + gl.sum(x3 * x3, axis=1)
-            rs = gl.rsqrt(ss * (1.0 / D) + eps)
-            q_dot = (
-                gl.convert_layout(
-                    self.rot_fp8(x0, 0, 128, ql, rs, cs_base, inv_scale), q_op
-                ),
-                gl.convert_layout(
-                    self.rot_fp8(x1, 128, 128, ql, rs, cs_base, inv_scale), q_op
-                ),
-                gl.convert_layout(
-                    self.rot_fp8(x2, 256, 128, ql, rs, cs_base, inv_scale), q_op
-                ),
-                gl.convert_layout(
-                    self.rot_fp8(x3, 384, 128, ql, rs, cs_base, inv_scale), q_op
-                ),
-            )
-            qr_dot = q_dot[0]
-        else:
-            x = self.load_q(0, D, cfg.WIDE_L).to(gl.float32)
-            rs = gl.rsqrt(gl.sum(x * x, axis=1) * (1.0 / D) + eps)
-            q_dot = gl.convert_layout(
-                self.rot_fp8(x, 0, D, cfg.WIDE_L, rs, cs_base, inv_scale), q_op
-            )
             qr_dot = q_dot
         return q_dot, qr_dot
 
@@ -1008,7 +933,7 @@ _sparse_mla_fp8_repr = make_kernel_repr(
 @gluon.jit(
     repr=_sparse_mla_fp8_repr,
     do_not_specialize=["num_queries", "num_splits", "main_row0", "extra_row0"],
-    do_not_specialize_on_alignment=["pos_ptr"],
+    do_not_specialize_on_alignment=["pos_ptr", "qpos_ptr"],
 )
 def _sparse_mla_fp8(
     q_ptr,  # [C, H, 512 + ROPE_TAIL] fp8 (u8 view) or bf16
@@ -1040,11 +965,9 @@ def _sparse_mla_fp8(
     cs_stride: gl.constexpr,
     out_scale_ptr,
     os_stride0: gl.constexpr,
-    qpos_ptr,  # [C] int64 positions: q is raw bf16, RoPE'd (and normed) in-kernel
+    qpos_ptr,  # [C] int64 positions: q is raw bf16, RoPE'd in-kernel
     qcs_ptr,  # [max_pos, 64] f32 cos | sin, for q
     qcs_stride: gl.constexpr,
-    q_eps,
-    APPLY_Q_NORM: gl.constexpr,
     num_queries,
     num_heads: gl.constexpr,
     sm_scale,
@@ -1092,11 +1015,6 @@ def _sparse_mla_fp8(
         q_scale = gl.load(q_scale_ptr)
         qraw = (qpos_ptr, qcs_ptr, qcs_stride, 1.0 / q_scale)
         q = None  # prepared in the loop, behind the first gather
-        if APPLY_Q_NORM:
-            # the norm needs a row reduction: convert_layout's LDS scratch aliases
-            # the ring, so this one prepares q before the loop
-            q = pgm.q_raw_norm(qpos_ptr, qcs_ptr, qcs_stride, 1.0 / q_scale, q_eps)
-            qraw = None
         c = gl.zeros([cfg.BLOCK_M], gl.float32, cfg.ROW_L) + (
             q_scale * k_scale * sm_scale_log2
         )

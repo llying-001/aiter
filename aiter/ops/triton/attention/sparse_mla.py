@@ -84,8 +84,10 @@ def _check_q_rope_fusion(
         raise ValueError(
             f"the fused q RoPE needs 8/16/32/64/128 heads, got {num_heads}"
         )
-    if q_scale is None or q_scale.numel() != 1:
-        raise ValueError("the fused q RoPE needs a single per-tensor q_scale")
+    if q_scale is None or q_scale.numel() != 1 or q_scale.device != q.device:
+        raise ValueError(
+            "the fused q RoPE needs a single per-tensor q_scale on q's device"
+        )
     if cos_sin_cache is None or cos_sin_cache.dtype != torch.float32:
         raise ValueError("q_rope_cos_sin_cache must be an f32 [P, 64] (cos | sin)")
     if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != 64:
@@ -99,6 +101,16 @@ def _check_q_rope_fusion(
         )
     if q.stride(2) != 1:
         raise ValueError("the fused q RoPE needs q with a unit last stride")
+    # the kernel steps one element at a time through positions and a cache row
+    if positions.stride(0) != 1 or cos_sin_cache.stride(1) != 1:
+        raise ValueError(
+            "q_rope_positions and the rows of q_rope_cos_sin_cache must be "
+            "contiguous"
+        )
+    if positions.device != q.device or cos_sin_cache.device != q.device:
+        raise ValueError(
+            "q_rope_positions and q_rope_cos_sin_cache must be on q's device"
+        )
 
 
 def _cache_pointers(fmt, kv, d_qk, kv_scale):
@@ -597,7 +609,6 @@ def _sparse_mla_fwd_gfx950_fp8(
     out_mxfp8,
     q_rope_positions=None,
     q_rope_cos_sin_cache=None,
-    q_norm_eps=None,
 ):
     """gfx950's kernel for a per-tensor fp8 cache with fp8 dots
     (_gluon_kernels/gfx950/attention/sparse_mla_fp8.py) and, when split, the
@@ -720,8 +731,6 @@ def _sparse_mla_fwd_gfx950_fp8(
         qpos_ptr=q_rope_positions,
         qcs_ptr=q_rope_cos_sin_cache,
         qcs_stride=0 if q_rope_positions is None else q_rope_cos_sin_cache.stride(0),
-        q_eps=0.0 if q_norm_eps is None else q_norm_eps,
-        APPLY_Q_NORM=q_norm_eps is not None,
         num_queries=C,
         num_heads=H,
         sm_scale=softmax_scale,
@@ -809,7 +818,6 @@ def sparse_mla_fwd(
     out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     q_rope_positions: torch.Tensor | None = None,
     q_rope_cos_sin_cache: torch.Tensor | None = None,
-    q_norm_eps: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Sparse (top-k gathered) MLA attention.
 
@@ -913,8 +921,6 @@ def sparse_mla_fwd(
             step away. Needs gfx950, an fp8_scalar cache with qk_rope_head_dim=0,
             kv_lora_rank=512, dot_precision="fp8", no -1 sentinels and no
             skip_reduce; anything else raises.
-        q_norm_eps: with q_rope_positions, also apply the weightless per-head RMS
-            norm (this eps) to q before the RoPE. Unoptimised.
         out_mxfp8: (data [C, H * D] e4m3, scale [C, H * D // 32] uint8 E8M0) in
             place of out, for the same caches: the output is stored
             MXFP8-quantized, one scale per 32 lanes, and data viewed as
@@ -954,8 +960,8 @@ def sparse_mla_fwd(
             skip_reduce,
             num_heads,
         )
-    elif q_rope_cos_sin_cache is not None or q_norm_eps is not None:
-        raise ValueError("q_rope_cos_sin_cache and q_norm_eps need q_rope_positions")
+    elif q_rope_cos_sin_cache is not None:
+        raise ValueError("q_rope_cos_sin_cache needs q_rope_positions")
     _check_index_stream(kv_indptr, kv_indices, num_queries, q.device)
     if attn_sink is not None and attn_sink.numel() != num_heads:
         raise ValueError(
@@ -1116,7 +1122,6 @@ def sparse_mla_fwd(
             out_mxfp8=out_mxfp8,
             q_rope_positions=q_rope_positions,
             q_rope_cos_sin_cache=q_rope_cos_sin_cache,
-            q_norm_eps=q_norm_eps,
         )
         if res is not None:
             return res
