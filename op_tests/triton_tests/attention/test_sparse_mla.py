@@ -631,8 +631,9 @@ def test_fp8_dots_keep_the_softmax_tail():
 
 
 def _rope_cast_q(q, pos, cos_sin, q_scale):
-    """The two-step path's Q prep: GPT-J RoPE on the last 64 columns in f32, then
-    * 1 / q_scale, saturate and cast to e4m3."""
+    """The fused q RoPE in torch: GPT-J RoPE on the last 64 columns in f32, pair
+    (2i, 2i + 1) turned by cos_sin[pos, i] and cos_sin[pos, 32 + i], then
+    * 1 / q_scale, saturated and cast to e4m3."""
     C, H, _ = q.shape
     x = q.float()
     pair = x[..., KV_LORA - ROPE :].reshape(C, H, ROPE // 2, 2)
@@ -650,71 +651,84 @@ def _rope_cast_q(q, pos, cos_sin, q_scale):
 @pytest.mark.parametrize("C", [1, 64, 1000])
 def test_sparse_mla_fused_q_rope(C, H, two_lists, out_mode):
     """q_rope_positions / q_rope_cos_sin_cache: raw bf16 q, RoPE'd and cast to e4m3
-    inside gfx950's fp8 kernel, against the two-step path (RoPE + cast in torch,
-    then the same kernel on fp8 q). Not bit-exact: a q code can land one e4m3 step
-    away from rounding order, which moves an output row by at most a bf16 ulp.
-    out_mode adds the inverse-RoPE output epilogue (vLLM always passes it) and its
-    MXFP8 variant, whose one-step q difference can flip an output's e4m3 rounding,
-    so that one is bounded by an e4m3 step (2**-3) of the largest output."""
+    inside gfx950's fp8 kernel, against reference() on the dequantized caches with
+    q RoPE'd and cast in torch (_rope_cast_q). out_mode adds the inverse-RoPE
+    output epilogue (vLLM always passes it) and its MXFP8 variant, dequantized
+    here. Tolerances as the other fp8-kernel tests: 7e-2, 0.1 with the epilogue."""
     _skip_unless_supported("fp8", "tensor")
     if arch_info.get_arch() != "gfx950":
         pytest.skip("the fused q RoPE is gfx950-only")
     B, nb = 64, 64
     sm = KV_LORA**-0.5
     torch.manual_seed(0)
-    q = torch.randn(C, H, KV_LORA, dtype=torch.bfloat16, device="cuda") * 2
-    kv = torch.randn(2, nb * B, KV_LORA, dtype=torch.bfloat16, device="cuda") * 2
+    # Unit-variance scores: a wrong q moves the softmax, while no row is so peaked
+    # that one key's e4m3 P rounding (up to 2**-4) decides its error.
+    q = torch.randn(C, H, KV_LORA, dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn(2, nb * B, KV_LORA, dtype=torch.bfloat16, device="cuda")
     main_u8, ks = quantize_flat_fp8(kv[0])
-    x_u8, x_ks = quantize_flat_fp8(kv[1] * 4)
+    x_u8, x_ks = quantize_flat_fp8(kv[1] * 0.5)
     main = main_u8.view(nb, B, -1)
     m_idx, m_ptr = make_indices(C, nb * B, 128, "cuda", 1, ragged=True)
+    truth = [dequant_flat_fp8(main, ks)]
+    idx, ptr = m_idx, m_ptr
     extra_args = {}
     if two_lists:
         x_idx, x_ptr = make_indices(C, nb * B, 256, "cuda", 2, ragged=True)
+        extra = x_u8.view(nb, B, -1)
         extra_args = {
-            "extra_kv": x_u8.view(nb, B, -1),
+            "extra_kv": extra,
             "extra_indptr": x_ptr,
             "extra_indices": x_idx,
             "extra_kv_scale": x_ks,
         }
+        truth.append(dequant_flat_fp8(extra, x_ks))
+        # reference() reads one list per row: the SWA keys, then the top-k keys,
+        # whose rows follow the main cache's in truth
+        mp, xp = m_ptr.tolist(), x_ptr.tolist()
+        rows = [
+            torch.cat([m_idx[mp[c] : mp[c + 1]], x_idx[xp[c] : xp[c + 1]] + nb * B])
+            for c in range(C)
+        ]
+        idx, ptr = torch.cat(rows), m_ptr + x_ptr
+    truth = torch.cat(truth).reshape(-1, KV_LORA).to(torch.bfloat16)
     sink = torch.randn(H, device="cuda")
     ang = torch.rand(4096, ROPE // 2, device="cuda") * 6.2831853
     cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1).contiguous()
     pos = torch.randint(0, 4096, (C,), device="cuda", dtype=torch.int64)
-    q_scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    q_scale = torch.full((1,), 2.0**-4, device="cuda", dtype=torch.float32)
 
-    epi = {}
+    kw = {}
     if out_mode != "bf16":
-        epi = {"inv_rope_positions": pos, "inv_rope_cos_sin_cache": cos_sin}
+        kw = {"inv_rope_positions": pos, "inv_rope_cos_sin_cache": cos_sin}
     mxfp8 = out_mode == "inv_rope_mxfp8"
+    if mxfp8:
+        data = torch.empty(C, H * KV_LORA, dtype=torch.float8_e4m3fn, device="cuda")
+        scale = torch.empty(C, H * KV_LORA // 32, dtype=torch.uint8, device="cuda")
+        kw["out_mxfp8"] = (data, scale)
+    out, _ = sparse_mla_fwd(
+        q,
+        main,
+        m_ptr,
+        m_idx,
+        sm,
+        kv_scale=ks,
+        qk_rope_head_dim=0,
+        dot_precision="fp8",
+        q_scale=q_scale,
+        attn_sink=sink,
+        q_rope_positions=pos,
+        q_rope_cos_sin_cache=cos_sin,
+        **extra_args,
+        **kw,
+    )
+    if mxfp8:
+        step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
+        out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
 
-    def run(q_in, **kw):
-        if mxfp8:
-            data = torch.empty(C, H * KV_LORA, dtype=torch.float8_e4m3fn, device="cuda")
-            scale = torch.empty(C, H * KV_LORA // 32, dtype=torch.uint8, device="cuda")
-            kw["out_mxfp8"] = (data, scale)
-        out = sparse_mla_fwd(
-            q_in,
-            main,
-            m_ptr,
-            m_idx,
-            sm,
-            kv_scale=ks,
-            qk_rope_head_dim=0,
-            dot_precision="fp8",
-            q_scale=q_scale,
-            attn_sink=sink,
-            **extra_args,
-            **epi,
-            **kw,
-        )[0]
-        if mxfp8:
-            step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
-            out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
-        return out
-
-    ref = run(_rope_cast_q(q, pos, cos_sin, q_scale))
-    out = run(q, q_rope_positions=pos, q_rope_cos_sin_cache=cos_sin)
-    tol = 2 ** (-3 if mxfp8 else -7) * ref.float().abs().max().item()
-    err = (out.float() - ref.float()).abs().max().item()
-    assert err <= tol, f"{out_mode}: max abs err {err:.3e} > {tol:.3e}"
+    q_ref = _rope_cast_q(q, pos, cos_sin, q_scale).float() * q_scale
+    ref = reference(q_ref, truth, idx, ptr, sm, sink)
+    if out_mode != "bf16":
+        ref = _inv_rope_ref(ref, pos, cos_sin)
+    e = rel_err(out, ref)
+    tol = 7e-2 if out_mode == "bf16" else 0.1
+    assert e < tol, f"{C=} {H=} {two_lists=} {out_mode}: rel-err {e:.3e}"
