@@ -275,6 +275,21 @@ def test_fp8_arch_gate(arch):
                 smd._check_fp8_arch(arch, fmt, q_dtype)
 
 
+def test_q_scale_is_checked_not_converted():
+    """CPU-only: q_scale reaches the kernel as passed, so one the kernel cannot
+    load as a single f32 is refused rather than converted."""
+    q = torch.empty(1, 16, KV_LORA, dtype=torch.bfloat16)
+    smd._check_q_scale(torch.ones(1), q)
+    smd._check_q_scale(torch.tensor(1.0), q)
+    for bad, match in (
+        (torch.ones(1, dtype=torch.bfloat16), "contiguous f32"),
+        (torch.ones(1, dtype=torch.float64), "contiguous f32"),
+        (torch.ones(16), "single per-tensor"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            smd._check_q_scale(bad, q)
+
+
 def test_native_dsmla_cache_rejected():
     """fp8_dsv32_mla behind a uint8 view, where this arch does not decode it."""
     arch = arch_info.get_arch()

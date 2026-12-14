@@ -45,6 +45,22 @@ def _check_out(out, q, kv_lora_rank):
     return out
 
 
+def _check_q_scale(q_scale, q):
+    """q_scale reaches the kernel as passed: the host path launches no GPU work,
+    so nothing converts it. Host metadata only."""
+    if q_scale.numel() != 1:
+        raise ValueError(
+            f"q_scale must be a single per-tensor value, got "
+            f"{tuple(q_scale.shape)}; per-head q scales are not supported"
+        )
+    if q_scale.dtype != torch.float32 or not q_scale.is_contiguous():
+        raise ValueError(
+            f"q_scale must be a contiguous f32 tensor, got {q_scale.dtype}"
+        )
+    if q_scale.device != q.device:
+        raise ValueError(f"q_scale is on {q_scale.device}, q is on {q.device}")
+
+
 def _check_q_rope_fusion(
     q,
     fmt,
@@ -84,10 +100,9 @@ def _check_q_rope_fusion(
         raise ValueError(
             f"the fused q RoPE needs 8/16/32/64/128 heads, got {num_heads}"
         )
-    if q_scale is None or q_scale.numel() != 1 or q_scale.device != q.device:
-        raise ValueError(
-            "the fused q RoPE needs a single per-tensor q_scale on q's device"
-        )
+    if q_scale is None:
+        raise ValueError("the fused q RoPE needs q_scale (the scale of its fp8 cast)")
+    _check_q_scale(q_scale, q)
     if cos_sin_cache is None or cos_sin_cache.dtype != torch.float32:
         raise ValueError("q_rope_cos_sin_cache must be an f32 [P, 64] (cos | sin)")
     if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != 64:
@@ -899,7 +914,8 @@ def sparse_mla_fwd(
             fp8_scalar kernel); fp8 q is passed
             straight through, and fp8 q under "bf16" dots is widened in-kernel.
 
-        q_scale: scalar f32, required when q arrives already fp8 (the scale it
+        q_scale: one contiguous f32 on q's device ([1] or 0-d), passed to the
+            kernel as is; required when q arrives already fp8 (the scale it
             was quantized with; the aiter asm convention). Ignored for bf16 q,
             which the kernel quantizes itself when dot_precision="fp8".
         out: optional [C, H, >= kv_lora_rank] bf16 destination.
@@ -1052,12 +1068,7 @@ def sparse_mla_fwd(
         # Caller-quantized q, tensor scale
         if q_scale is None:
             raise ValueError("fp8 q needs q_scale (the scale it was quantized with)")
-        if q_scale.numel() != 1:
-            raise ValueError(
-                f"q_scale must be a single per-tensor value, got "
-                f"{tuple(q_scale.shape)}; per-head q scales are not supported"
-            )
-        q_scale = q_scale.reshape(1).to(torch.float32).contiguous()
+        _check_q_scale(q_scale, q)
     cache, alt, scl, block_size = _cache_pointers(fmt, kv_buffer, d_qk, kv_scale)
     if has_extra:
         x_cache, x_alt, x_scl, x_block_size = _cache_pointers(
@@ -1066,9 +1077,7 @@ def sparse_mla_fwd(
         extra_indices = _as_int32_contiguous_1d(extra_indices)
         extra_indptr = _as_int32_contiguous_1d(extra_indptr)
     fp8_dots = _resolve_dot_precision(dot_precision, fmt, arch)
-    if q_raw:
-        q_scale = q_scale.reshape(1).to(torch.float32).contiguous()
-    elif not q_is_fp8:
+    if not q_is_fp8 and not q_raw:
         # q_scale describes an fp8 q's encoding. With bf16 q the kernel quantizes
         # per (query, head-block) tile when the dots are fp8, so a caller-supplied
         # scale has nothing to apply to; callers pass layer._q_scale regardless.
