@@ -75,6 +75,8 @@ skip_tests=(
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
     "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
     "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
+    # the rank harness the monokernel tests import, not a test
+    "op_tests/multigpu_tests/monokernel_rank_harness.py"
 )
 
 # When AITER_TEST is set, files are already the exact list for this shard (from artifact).
