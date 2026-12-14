@@ -923,8 +923,11 @@ class Program:
             self.store_rows(x, base, out_stride1)
 
 
+# qcs_stride is 0 unless q is RoPE'd in-kernel, so it marks the raw-q variant in
+# the name, which pointer arguments do not reach.
 _sparse_mla_fp8_repr = make_kernel_repr(
-    "_sparse_mla_fp8", ["BLOCK_H", "ROPE_TAIL", "LAZY_LOG2", "ADDR64", "HEAD_BLOCKS"]
+    "_sparse_mla_fp8",
+    ["BLOCK_H", "ROPE_TAIL", "LAZY_LOG2", "ADDR64", "HEAD_BLOCKS", "qcs_stride"],
 )
 
 
