@@ -13,6 +13,7 @@ _HAS_SCHED_BARRIER = gl.constexpr(
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 FLT_MAX = gl.constexpr(3.4028234663852886e38)
+RCP_LN2 = gl.constexpr(1.44269504)
 
 
 @gluon.constexpr_function
@@ -30,11 +31,34 @@ def fast_maximum(a, b):
 
 @gluon.constexpr_function
 def _scale_split(sm_scale):
-    # Returns the Q sign and a positive log2 scale. FP32 rounds a scale with
+    # Returns (q_sign, qk_scale, split_log2). FP32 rounds a scale with
     # magnitude up to 2**-150 to zero: Q is then cleared and the scale is 1.
-    if abs(sm_scale) <= 2.0**-150:
-        return 0.0, 1.0
-    return (-1.0 if sm_scale < 0 else 1.0), abs(sm_scale) * 1.44269504
+    mag = abs(sm_scale)
+    if mag <= 2.0**-150:
+        return 0.0, 1.0, False
+    q_sign = -1.0 if sm_scale < 0 else 1.0
+    log2_scale = mag * 1.44269504
+    # Keep qk_scale finite in FP32 when sm_scale is finite but sm_scale * log2(e)
+    # would overflow; apply log2(e) after subtracting the row max instead.
+    if log2_scale > 3.4028234663852886e38:
+        return q_sign, mag, True
+    return q_sign, log2_scale, False
+
+
+@gluon.jit
+def _shift_qk(qk, qk_scale, m_ij, SPLIT_LOG2: gl.constexpr):
+    shifted = gl.fma(qk, qk_scale, -m_ij[:, None])
+    if SPLIT_LOG2:
+        shifted = shifted * gl.to_tensor(RCP_LN2).to(gl.float32)
+    return shifted
+
+
+@gluon.jit
+def _compute_alpha(m_i, m_ij, SPLIT_LOG2: gl.constexpr):
+    diff = m_i - m_ij
+    if SPLIT_LOG2:
+        diff = diff * gl.to_tensor(RCP_LN2).to(gl.float32)
+    return gl.exp2(diff)
 
 
 @gluon.jit
@@ -487,6 +511,7 @@ def _mha_fwd_subtiled(
 
     # -inf masks need a positive scale, so the sign or a zero scale goes into Q.
     Q_SIGN: gl.constexpr = _scale_split(SM_SCALE)[0]
+    SPLIT_LOG2: gl.constexpr = _scale_split(SM_SCALE)[2]
     # FP32 keeps a subnormal scale from promoting the softmax state to FP64.
     qk_scale = gl.to_tensor(_scale_split(SM_SCALE)[1]).to(gl.float32)
 
@@ -690,8 +715,8 @@ def _mha_fwd_subtiled(
 
     qk = concat_subtile(qk0, qk1)
     m_ij = fast_maximum(m_i, gl.reduce(qk, 1, fast_maximum) * qk_scale)
-    qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
-    qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
+    qk0_shifted = _shift_qk(qk0, qk_scale, m_ij, SPLIT_LOG2)
+    qk1_shifted = _shift_qk(qk1, qk_scale, m_ij, SPLIT_LOG2)
     p0 = gl.exp2(qk0_shifted)
     k0 = local_load_k(
         k_buffer, read_idx_k, 0, BLOCK_N, HEAD_DIM_POW2, layout=DOT_LAYOUT_K
@@ -731,7 +756,7 @@ def _mha_fwd_subtiled(
             )
             read_idx_k += 1
             p1 = gl.exp2(qk1_shifted)
-            alpha = gl.exp2(m_i - m_ij)
+            alpha = _compute_alpha(m_i, m_ij, SPLIT_LOG2)
             p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
             m_i = m_ij
             v_desc = tdm_load_v(
@@ -830,8 +855,8 @@ def _mha_fwd_subtiled(
                 layout=DOT_LAYOUT_K_SCALE,
             )
             m_ij = fast_maximum(m_i, m_ij)
-            qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
-            qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
+            qk0_shifted = _shift_qk(qk0, qk_scale, m_ij, SPLIT_LOG2)
+            qk1_shifted = _shift_qk(qk1, qk_scale, m_ij, SPLIT_LOG2)
             p0 = gl.exp2(qk0_shifted)
         gl.amd.gfx1250.tdm.async_wait(0)
     else:
@@ -858,7 +883,7 @@ def _mha_fwd_subtiled(
                 )
                 read_idx_k += 1
                 p1 = gl.exp2(qk1_shifted)
-                alpha = gl.exp2(m_i - m_ij)
+                alpha = _compute_alpha(m_i, m_ij, SPLIT_LOG2)
                 if EARLY_P_PREP:
                     p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
                 m_i = m_ij
@@ -961,8 +986,8 @@ def _mha_fwd_subtiled(
                     layout=DOT_LAYOUT_K_SCALE,
                 )
                 m_ij = fast_maximum(m_i, m_ij)
-                qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
-                qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
+                qk0_shifted = _shift_qk(qk0, qk_scale, m_ij, SPLIT_LOG2)
+                qk1_shifted = _shift_qk(qk1, qk_scale, m_ij, SPLIT_LOG2)
                 p0 = gl.exp2(qk0_shifted)
 
         # iter last - 2 and last - 1
@@ -1022,7 +1047,7 @@ def _mha_fwd_subtiled(
                     )
                     read_idx_k += 1
                     p1 = gl.exp2(qk1_shifted)
-                    alpha = gl.exp2(m_i - m_ij)
+                    alpha = _compute_alpha(m_i, m_ij, SPLIT_LOG2)
                     if EARLY_P_PREP:
                         p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
                     m_i = m_ij
@@ -1159,8 +1184,8 @@ def _mha_fwd_subtiled(
                             HEAD_DIM_POW2_MX,
                             layout=DOT_LAYOUT_K_SCALE,
                         )
-                    qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
-                    qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
+                    qk0_shifted = _shift_qk(qk0, qk_scale, m_ij, SPLIT_LOG2)
+                    qk1_shifted = _shift_qk(qk1, qk_scale, m_ij, SPLIT_LOG2)
                     p0 = gl.exp2(qk0_shifted)
                     if first:
                         v_desc = tdm_load_v(
@@ -1201,7 +1226,7 @@ def _mha_fwd_subtiled(
                 )
                 read_idx_k += 1
                 p1 = gl.exp2(qk1_shifted)
-                alpha = gl.exp2(m_i - m_ij)
+                alpha = _compute_alpha(m_i, m_ij, SPLIT_LOG2)
                 if EARLY_P_PREP:
                     p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
                 m_i = m_ij
@@ -1316,8 +1341,8 @@ def _mha_fwd_subtiled(
                     HEAD_DIM_POW2_MX,
                     layout=DOT_LAYOUT_K_SCALE,
                 )
-                qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
-                qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
+                qk0_shifted = _shift_qk(qk0, qk_scale, m_ij, SPLIT_LOG2)
+                qk1_shifted = _shift_qk(qk1, qk_scale, m_ij, SPLIT_LOG2)
                 p0 = gl.exp2(qk0_shifted)
                 v_desc = tdm_load_v(
                     v_desc,
@@ -1354,7 +1379,7 @@ def _mha_fwd_subtiled(
                 )
                 read_idx_k += 1
                 p1 = gl.exp2(qk1_shifted)
-                alpha = gl.exp2(m_i - m_ij)
+                alpha = _compute_alpha(m_i, m_ij, SPLIT_LOG2)
                 if EARLY_P_PREP:
                     p_quant, l_i = prepare_p(p0, p1, l_i, alpha, DOT_LAYOUT_P)
                 m_i = m_ij
@@ -1442,14 +1467,14 @@ def _mha_fwd_subtiled(
             acc1 = gl.amd.cdna5.wmma_scaled(
                 p_quant, 0, "e4m3", v1, v1_scale, "e4m3", acc1
             )
-            qk0_shifted = gl.fma(qk0, qk_scale, -m_ij[:, None])
-            qk1_shifted = gl.fma(qk1, qk_scale, -m_ij[:, None])
+            qk0_shifted = _shift_qk(qk0, qk_scale, m_ij, SPLIT_LOG2)
+            qk1_shifted = _shift_qk(qk1, qk_scale, m_ij, SPLIT_LOG2)
             p0 = gl.exp2(qk0_shifted)
 
     # iter last
 
     p1 = gl.exp2(qk1_shifted)
-    alpha = gl.exp2(m_i - m_ij)
+    alpha = _compute_alpha(m_i, m_ij, SPLIT_LOG2)
     m_i = m_ij
     acc0 = acc0 * alpha[:, None]
     acc1 = acc1 * alpha[:, None]

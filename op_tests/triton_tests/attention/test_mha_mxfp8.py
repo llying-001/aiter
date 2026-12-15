@@ -84,6 +84,9 @@ class Case:
             Case(1, 8, 8, 256, 256, 128),
             # Both modes disable warp pipeline stages on this short D64 shape.
             Case(32, 8, 8, 192, 192, 64),
+            # Short D128 shapes reaching both stage-disable dispatch rules.
+            Case(32, 8, 8, 192, 193, 128),
+            Case(32, 8, 8, 192, 192, 128),
             # Partial query tiles at the two/three KV-tile pipeline boundary.
             Case(1, 4, 2, 192, 192, 128),
             Case(1, 4, 2, 320, 320, 128),
@@ -173,10 +176,16 @@ def init_signs(shape, exponent):
         # Scores of +/-2**127 and a subnormal scale give logits of +/-0.5.
         (512, 512, True, 2.0**-128, "large"),
         (600, 700, False, -(2.0**-128), "large"),
+        # Finite FP32 scales whose log2 product exceeds FLT_MAX stay finite.
+        (512, 512, True, 3e38, "zero"),
+        (600, 700, False, 3e38, "zero"),
+        (600, 700, True, -3e38, "zero"),
+        (512, 512, True, 3e38, "tiny"),
+        (600, 700, False, -3e38, "tiny"),
     ],
 )
 def test_mha_mxfp8_exceptional_scale(sq, sk, causal, sm_scale, scores):
-    """Masks and softmax stay exact for tiny, subnormal, zero and negative scales."""
+    """Masks and softmax stay exact for tiny, subnormal, zero, negative and huge scales."""
     if get_arch() not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("Only supported on gfx1250")
     torch.manual_seed(0)
@@ -187,6 +196,11 @@ def test_mha_mxfp8_exceptional_scale(sq, sk, causal, sm_scale, scores):
         k_ref, k, k_scale = init_signs((b, h, sk, d), 64)
         # Scores are +/-2**127; a normal reference scale avoids FP32 subnormals.
         ref_scale = sm_scale * 2.0**127
+    elif scores == "tiny":
+        q_ref, q, q_scale = init_signs((b, h, sq, d), -63)
+        k_ref, k, k_scale = init_signs((b, h, sk, d), -63)
+        # Scores are +/-2**-126; a normal reference scale avoids FP32 overflow.
+        ref_scale = sm_scale * 2.0**-126
     else:
         q_ref, q, q_scale = init_qkv((b, h, sq, d), -1)
         k_ref, k, k_scale = init_qkv((b, h, sk, d), -1)
@@ -200,7 +214,7 @@ def test_mha_mxfp8_exceptional_scale(sq, sk, causal, sm_scale, scores):
     out = mha_fwd(q, k, v, q_scale, k_scale, v_scale, sm_scale=sm_scale, causal=causal)
 
     assert torch.isfinite(out).all()
-    if scores == "zero":
+    if scores == "zero" and causal and sq == sk:
         # Query 0 sees key 0 only, so its output is exactly V[0].
         assert torch.equal(out[:, :, 0].float(), v_ref[:, :, 0])
     o_ref = mha_torch(q_ref, k_ref, v_ref, ref_scale, causal=causal)
