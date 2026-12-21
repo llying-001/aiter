@@ -1256,6 +1256,7 @@ def _grouped_a8w4_tdm_moe(
         and os.environ.get("AITER_TDM_FUSE_PSUM_QUANT", "1") in ("1", "true", "True")
     )
     ep_psum_params = None
+    _tp_psum_params = None
     _m_expert_tile_map = None
     if _compact:
         psum = stage2_scatter.compact_psum
@@ -1272,7 +1273,23 @@ def _grouped_a8w4_tdm_moe(
             "True",
         )
         _presort = _take_qwen38_presort(topk_ids, E, _align_m, min(tile_m, tile_m2))
-        if _presort is not None:
+        if _presort is not None and _presort.get("kind") == "masked":
+            # Router-provided masked rows (slot + expert * route_max_m) and counts:
+            # the quant kernel derives the starts and writes psum; the GEMMs locate
+            # their experts by psum search.
+            _masked_m = None
+            topids_to_rows = _presort["rows"].view(token_num, topk)
+            psum = torch.empty(E, dtype=torch.int32, device=topk_ids.device)
+            _tp_psum_params = {
+                "masked_m": _presort["counts"],
+                "psum": psum,
+                "rows_out": torch.empty_like(topids_to_rows),
+                "experts": E,
+                "tile_m": _align_m,
+                "route_max_m": int(_presort["route_max_m"]),
+            }
+            _m_expert_tile_map = _presort.get("tile_map")
+        elif _presort is not None:
             _masked_m = None
             topids_to_rows = _presort["rows"].view(token_num, topk)
             psum = _presort["psum"]
@@ -1449,6 +1466,7 @@ def _grouped_a8w4_tdm_moe(
     # dummy topk_ids, so its token count cannot size a per-token scale buffer.
     _compact_ascale = (
         not _compact
+        and _tp_psum_params is None
         and not _prequantized
         and not a_preshuffled
         and _ep_nvr is None
@@ -1528,12 +1546,15 @@ def _grouped_a8w4_tdm_moe(
             out_scale=_compact_ascale_buf,
             row_to_token=_row_to_token,
             ep_psum_params=ep_psum_params,
+            tp_psum_params=_tp_psum_params,
             row_major_scale=_row_major_a1,
             payload_preshuffled=a_preshuffled,
             clear_counter=(
                 _g2l_counter if _apre_route_fold and _direct_ep_mask else None
             ),
         )
+        if _tp_psum_params is not None:
+            topids_to_rows = _tp_psum_params["rows_out"]
         if _compact_ascale:
             a1_scale = flydsl_moe_scatter_preshuffle_scale(
                 _compact_ascale_buf,
@@ -2066,7 +2087,7 @@ def _take_qwen38_presort(topk_ids, experts, align_m, expert_tile_m):
         or tuple(aux["topk_ids"].shape) != tuple(topk_ids.shape)
         or int(aux["experts"]) != int(experts)
         or int(aux["align"]) != int(align_m)
-        or int(aux["etm"]) != int(expert_tile_m)
+        or (aux.get("kind") != "masked" and int(aux["etm"]) != int(expert_tile_m))
     ):
         return None
     return aux
