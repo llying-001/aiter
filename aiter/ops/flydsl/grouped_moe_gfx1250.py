@@ -1271,14 +1271,21 @@ def _grouped_a8w4_tdm_moe(
             "true",
             "True",
         )
-        _masked_m, topids_to_rows, psum, _m_expert_tile_map = fused_route_psum_remap(
-            topk_ids,
-            E,
-            max_m,
-            _align_m,
-            expert_tile_m=min(tile_m, tile_m2),
-            emit_aux=emit_route_aux,
-        )
+        _presort = _take_qwen38_presort(topk_ids, E, _align_m, min(tile_m, tile_m2))
+        if _presort is not None:
+            _masked_m = None
+            topids_to_rows = _presort["rows"].view(token_num, topk)
+            psum = _presort["psum"]
+            _m_expert_tile_map = _presort["tile_map"]
+        else:
+            _masked_m, topids_to_rows, psum, _m_expert_tile_map = fused_route_psum_remap(
+                topk_ids,
+                E,
+                max_m,
+                _align_m,
+                expert_tile_m=min(tile_m, tile_m2),
+                emit_aux=emit_route_aux,
+            )
     elif _fuse_psum_quant:
         # The remapper's scan and ep_rowmap scatter ride the quant kernel:
         # every workgroup re-derives the (E,) prefix in LDS, so this launch
@@ -2013,6 +2020,56 @@ def resolve_strict_q_dtype_a(
 
 
 _QWEN38_SMALLM_MAX_M = 256
+
+# SGLang's fused Qwen3.8 router (SGLANG_QWEN38_OPT_MOE_ROUTER) can build the contiguous
+# route layout itself (the outputs of fused_route_psum_remap) and hand it to the next
+# grouped MoE call on this thread; that call then skips its route + psum launch. The
+# caller clears the registration after the call. CUDA-graph replay keeps whatever the
+# capture did.
+_QWEN38_PRESORT = threading.local()
+
+
+def register_qwen38_presort(aux: dict | None) -> None:
+    """``aux``: topk_ids (the tensor the call will get), rows (M * topk int32), psum (E
+    int32), tile_map, align, etm, experts. None clears it."""
+    _QWEN38_PRESORT.aux = aux
+
+
+def qwen38_presort_tiles(token_num: int, q_dtype_a) -> tuple[int, int]:
+    """(row alignment, fine expert tile) the Qwen3.8-Flash-Next grouped MoE call uses at
+    ``token_num`` rows, for a caller that builds the presorted layout."""
+    cfg_row, tdm_kw = resolve_tdm_tiles(
+        csv_token_count=token_num,
+        split_m=None,
+        model_dim=2560,
+        inter_dim=640,
+        experts=513,
+        topk=11,
+        activation=ActivationType.Silu,
+        dtype=dtypes.bf16,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=QuantType.per_1x32,
+        ep_fused=False,
+    )
+    tile_m = tdm_kw.get("tile_m", TDM_TILE_M)
+    tile_m2 = tdm_kw.get("tile_m2", tile_m)
+    return max(tile_m, tile_m2), min(tile_m, tile_m2)
+
+
+def _take_qwen38_presort(topk_ids, experts, align_m, expert_tile_m):
+    aux = getattr(_QWEN38_PRESORT, "aux", None)
+    _QWEN38_PRESORT.aux = None
+    if (
+        aux is None
+        or aux["topk_ids"].data_ptr() != topk_ids.data_ptr()
+        or tuple(aux["topk_ids"].shape) != tuple(topk_ids.shape)
+        or int(aux["experts"]) != int(experts)
+        or int(aux["align"]) != int(align_m)
+        or int(aux["etm"]) != int(expert_tile_m)
+    ):
+        return None
+    return aux
 
 
 @functools.lru_cache(maxsize=None)
