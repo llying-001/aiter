@@ -1072,7 +1072,7 @@ def _grouped_a8w4_tdm_moe(
         and not enable_ep_scatter
         and not _packed_expert_map
         and token_num * topk <= _FUSED_ROUTE_PSUM_MAX_NUMEL
-        and int(E) <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
+        and int(E) <= _fused_route_psum_max_experts()
     )
     # MegaMoE A-preshuffle EP path: the LDS route kernel -1-fills row_to_token
     # (no fill launch), routes on MegaMoE's aligned per-rank expert slice (no
@@ -2607,6 +2607,30 @@ def _get_compiled_route_psum_fused(emit_aux: bool = True):
 # are both one slot per lane.
 _FUSED_ROUTE_PSUM_MAX_NUMEL = 2048
 _FUSED_ROUTE_PSUM_MAX_EXPERTS = 512
+# AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1 adds a 1024-lane build of the kernel for
+# 512 < E <= 1024 (Qwen3.8-Flash-Next: 512 routed + 1 shared expert).
+_FUSED_ROUTE_PSUM_WIDE = os.environ.get("AITER_MOE_FUSED_ROUTE_PSUM_WIDE", "0") in (
+    "1",
+    "true",
+    "True",
+)
+
+
+def _fused_route_psum_max_experts() -> int:
+    if _FUSED_ROUTE_PSUM_WIDE:
+        from aiter.ops.flydsl.kernels.moe_route_psum_wide import WIDE_ROUTE_EXPERTS
+
+        return WIDE_ROUTE_EXPERTS
+    return _FUSED_ROUTE_PSUM_MAX_EXPERTS
+
+
+@functools.cache
+def _get_compiled_route_psum_fused_wide(emit_aux: bool = True):
+    from aiter.ops.flydsl.kernels.moe_route_psum_wide import (
+        build_moe_route_psum_fused_wide_module,
+    )
+
+    return build_moe_route_psum_fused_wide_module(emit_aux)
 
 
 def fused_route_psum_remap(
@@ -2631,10 +2655,10 @@ def fused_route_psum_remap(
     # its LDS route counter is one slot per expert, so widening E needs a bigger
     # allocation, not just a carry. Fail loudly rather than silently drop the
     # experts past the block, which is the bug the chunked scan fixed there.
-    if experts > _FUSED_ROUTE_PSUM_MAX_EXPERTS:
+    if experts > _fused_route_psum_max_experts():
         raise ValueError(
             f"fused_route_psum_remap supports at most "
-            f"{_FUSED_ROUTE_PSUM_MAX_EXPERTS} experts, got {experts}; "
+            f"{_fused_route_psum_max_experts()} experts, got {experts}; "
             f"use flydsl_moe_topids_to_rows + contiguous_psum_remap instead"
         )
     topids_to_rows = torch.empty(numel, dtype=torch.int32, device=device)
@@ -2651,7 +2675,11 @@ def fused_route_psum_remap(
         if expert_tile_m is not None
         else torch.empty(0, dtype=torch.int32, device=device)
     )
-    launch = _get_compiled_route_psum_fused(emit_aux)
+    launch = (
+        _get_compiled_route_psum_fused(emit_aux)
+        if experts <= _FUSED_ROUTE_PSUM_MAX_EXPERTS
+        else _get_compiled_route_psum_fused_wide(emit_aux)
+    )
     _run_compiled(
         launch,
         ptr_arg(topk_ids.to(torch.int32).reshape(-1)),
