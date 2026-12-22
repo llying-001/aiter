@@ -1085,9 +1085,9 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
             from .flydsl import qwen38_prefill_ptpc as _q38_ptpc
 
             if _q38_ptpc.ptpc_tiles_enabled():
-                name = _q38_ptpc.ptpc_kernel_name(m, n, k)
-                if name is not None:
-                    return {"libtype": "flydsl", "splitK": 0, "kernelName": name}
+                q38_config = _q38_ptpc.ptpc_config(m, n, k)
+                if q38_config is not None:
+                    return q38_config
     q_dtype = dtypes.i8 if is_int8 else dtypes.fp8
     # INT8 kernel names encode the physical K specialization, so padded
     # weights must resolve against the effective launch K. Preserve the
@@ -1138,6 +1138,11 @@ def _gemm_a8w8_bpreshuffle_into(
     # with XQ zero-padded to match.
     if w_k > k:
         XQ = F.pad(XQ.contiguous(), (0, w_k - k), value=0)
+    if config is not None and config["libtype"] == "qwen38_ptpc_compute":
+        # Only AITER_QWEN38_PREFILL_PTPC_TILES's table names this libtype.
+        from .flydsl.qwen38_prefill_ptpc import run_ptpc_compute
+
+        return run_ptpc_compute(XQ, WQ, x_scale, w_scale, Y, config["kernelName"])
     if config is not None:
         libtype = config["libtype"]
         splitK = int(config["splitK"])
