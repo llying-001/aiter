@@ -16,16 +16,18 @@ the grouped MoE call takes from the router + the tp_psum quant kernel today:
   ``_emit_quant_block_loop`` (one quant per token and K group, stored to the token's 11 rows), so
   they are the quant kernel's bytes.
 
-Up to 16 workgroups of 8 waves, all in one cluster (M <= 128). Routing: with ``redundant`` (M <= 8)
-every workgroup routes all tokens itself (wave = token) and keeps the ids in LDS; otherwise wave
-``8 b + w`` routes token ``8 b + w``, stores the ids, and one cluster barrier publishes them. Plan,
-in every workgroup from all ids: a per-expert token bitmask (LDS atomic OR), counts by popcount,
+Workgroups of 8 waves in independent clusters (M <= 128; nothing waits across clusters).
+Routing: with ``redundant`` (M <= 8) every workgroup is its own cluster, routes all tokens
+itself (wave = token) and keeps the ids in LDS; otherwise a cluster has ceil(M / 8) workgroups,
+its wave ``8 b + w`` routes token ``8 b + w`` and stores the ids to the cluster's exchange slice,
+and one cluster barrier publishes them. Every cluster thus routes all M tokens. Plan, in every
+workgroup from all ids (sized for M at build time): a per-expert token bitmask (LDS atomic OR), counts by popcount,
 the tile-aligned prefix, and the row of (token, expert) = start + popcount of the expert's bits
 below the token. Rows are thus in token order inside an expert and the same in every workgroup,
 with no global atomics or counters; a row's GEMM result does not depend on its position, so the
-MoE output equals the served path's. Quant: the M x 10 (token, K group) units are split evenly
-over the waves; each wave loads its units' hidden slices at kernel start, so that HBM latency
-runs under the routing and the plan.
+MoE output equals the served path's. Quant: the M x 10 (token, K group) units are spread one
+per wave over all clusters' waves; each wave loads its unit's hidden slice at kernel start, so
+that HBM latency runs under the routing and the plan.
 """
 
 import functools
@@ -63,11 +65,12 @@ EXPERTS = N_ROUTED + 1
 LOGIT_STRIDE = N_ROUTED + 16
 WAVE = 32
 WAVES_PER_BLOCK = BLOCK_THREADS // WAVE
-# One cluster holds every workgroup: the plan needs all tokens' ids after one cluster barrier.
+# A cluster routes every token (one per wave) and a cluster has at most 16 workgroups.
 MAX_BLOCKS = 16
 MAX_WAVES = WAVES_PER_BLOCK * MAX_BLOCKS
 MAX_TOKENS = MAX_WAVES
-# Up to this many tokens every workgroup routes all of them (one per wave): no id exchange.
+# Up to this many tokens every workgroup routes all of them (one per wave): no id exchange,
+# no cluster barrier. (Two tokens per wave at M 16 measured slower than the cluster path.)
 REDUNDANT_TOKENS = WAVES_PER_BLOCK
 MASK_DWORDS = MAX_TOKENS // 32
 MASK_WORDS = N_ROUTED * MASK_DWORDS
@@ -82,7 +85,8 @@ assert MASK_WORDS % BLOCK_THREADS == 0 and SCAN_EXPERTS >= EXPERTS
 
 @fx.struct
 class _FrontendStorage:
-    # bit t % 32 of masks[e * MASK_DWORDS + t // 32]: token t routes to routed expert e.
+    # bit t % 32 of masks[e * mask_dwords + t // 32]: token t routes to routed expert e
+    # (mask_dwords = ceil(M / 32) of the build, at most MASK_DWORDS).
     masks: fx.Array[fx.Int32, MASK_WORDS, 16]
     wave_sums: fx.Array[fx.Int32, WAVES_PER_BLOCK, 16]
     starts: fx.Array[fx.Int32, SCAN_EXPERTS, 16]
@@ -107,30 +111,114 @@ def _wave_max_i32(x):
     return x
 
 
-def frontend_launch_shape(m: int, block_iters: int = 10):
-    """(units per wave, workgroups, redundant routing) at m tokens; a unit is one token's
-    K group of ``block_iters``. Units per wave divide ``block_iters``, so all units of a
-    wave are one token's."""
-    units = m * block_iters
-    upw = next(
-        d for d in range(1, block_iters + 1)
-        if block_iters % d == 0 and units <= d * MAX_WAVES
+def _load_logits(l_rsrc, token, m_u, lane):
+    """Issue the loads of one token's logits (lane: columns 16 lane .. 16 lane + 15, and
+    the shared-gate logit). A wave past the last token loads token 0 (stores masked)."""
+    valid = token < m_u
+    token_eff = valid.select(token, fx.Uint32(0))
+    row_dw = fx.Int32(token_eff) * LOGIT_STRIDE
+    col0 = fx.Int32(lane) * 16
+    raws = [
+        buffer_ops.buffer_load(l_rsrc, row_dw + col0 + q * 4, vec_width=4, dtype=T.i32)
+        for q in range_constexpr(4)
+    ]
+    shared_raw = buffer_ops.buffer_load(
+        l_rsrc, row_dw + N_ROUTED, vec_width=1, dtype=T.i32
     )
-    blocks = -(-(units // upw) // WAVES_PER_BLOCK)
-    return upw, blocks, m <= REDUNDANT_TOKENS
+    return raws, shared_raw, valid, token_eff
+
+
+def _route_topk(raws, shared_raw, lane, shared_scale):
+    """The Gluon router's top-10 softmax of one token: lane k < 10 gets (id, weight) of
+    slot k, lane 10 the shared expert's (512, sigmoid(shared logit) * scale)."""
+    c0_i32 = fx.Int32(0)
+    col0 = fx.Int32(lane) * 16
+    keys = []
+    for q in range_constexpr(4):
+        vec = fx.Vector(raws[q])
+        for j in range_constexpr(4):
+            bits = fx.Int32(vec[j])
+            # Order-preserving 16-bit code of the BF16 value, -0.0 tied to +0.0;
+            # 65535 - id below it, so the max is the largest logit, lowest id.
+            h = (bits >> 16) & 0xFFFF
+            h = (h == 0x8000).select(c0_i32, h)
+            o = (h >= 0x8000).select(fx.Int32(0xFFFF) - h, h | 0x8000)
+            keys.append((o - 0x8000) * 65536 + (fx.Int32(65535 - (q * 4 + j)) - col0))
+    shared_logit = fx.Int32(shared_raw).bitcast(fx.Float32)
+
+    ids_k = []
+    e_k = []
+    denom = fx.Float32(0.0)
+    lmax = None
+    for k in range_constexpr(TOPK):
+        lm = keys[0]
+        for j in range_constexpr(1, 16):
+            lm = fx.max(lm, keys[j])
+        kmax = _wave_max_i32(lm)
+        idx = fx.Int32(65535) - (kmax & 0xFFFF)
+        ob = (kmax >> 16) + 0x8000
+        hb = (ob >= 0x8000).select(ob & 0x7FFF, fx.Int32(0xFFFF) - ob)
+        val = (hb << 16).bitcast(fx.Float32)
+        if const_expr(k == 0):
+            lmax = val
+        e = fx.exp2((val - lmax) * fx.Float32(LOG2E))
+        denom = denom + e
+        ids_k.append(idx)
+        e_k.append(e)
+        if const_expr(k + 1 < TOPK):
+            keys = [(kk == kmax).select(fx.Int32(KEY_DEAD), kk) for kk in keys]
+    inv = fx.Float32(1.0) / denom
+    sig = (
+        fx.Float32(1.0)
+        / (fx.Float32(1.0) + fx.exp2(shared_logit * fx.Float32(-LOG2E)))
+        * shared_scale
+    )
+    my_id = fx.Int32(N_ROUTED)
+    my_w = sig
+    for k in range_constexpr(TOPK):
+        is_k = fx.Int32(lane) == k
+        my_id = is_k.select(ids_k[k], my_id)
+        my_w = is_k.select(e_k[k] * inv, my_w)
+    return (my_id, my_w)
+
+
+def frontend_launch_shape(m: int, block_iters: int = 10, upw: int = 1):
+    """Launch and build parameters at m tokens: (units per wave, workgroups per cluster,
+    clusters, redundant routing, route_iters, mask_dwords). A unit is one token's K group
+    of ``block_iters``, and ``upw`` divides ``block_iters``, so all units of a wave are one
+    token's. Up to REDUNDANT_TOKENS every workgroup routes all tokens (one per wave) and is
+    its own cluster; above, every cluster of ceil(m / 8)
+    workgroups routes all m tokens (one per wave). Either way every cluster plans all m
+    tokens itself, and the quant units are spread over all clusters' waves."""
+    assert block_iters % upw == 0
+    redundant = m <= REDUNDANT_TOKENS
+    bpc = 1 if redundant else -(-m // WAVES_PER_BLOCK)
+    clusters = -(-(m * block_iters // upw) // (bpc * WAVES_PER_BLOCK))
+    route_iters = -(-(m * SLOTS) // BLOCK_THREADS)
+    mask_dwords = -(-m // 32)
+    return upw, bpc, clusters, redundant, route_iters, mask_dwords
 
 
 @functools.cache
 def build_qwen38_moe_frontend_module(
-    feat_dim: int, wmma_rep: int, quant_mode: str, upw: int, redundant: bool
+    feat_dim: int,
+    wmma_rep: int,
+    quant_mode: str,
+    upw: int,
+    redundant: bool,
+    route_iters: int = ROUTE_ITERS,
+    mask_dwords: int = MASK_DWORDS,
 ):
+    """The plan sized for M tokens: ``route_iters`` = ceil(11 M / 256), ``mask_dwords`` =
+    ceil(M / 32)."""
+    assert 1 <= route_iters <= ROUTE_ITERS and 1 <= mask_dwords <= MASK_DWORDS
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
     if not L.use_pk8 or L.warps_per_block != WAVES_PER_BLOCK:
         raise NotImplementedError("the Qwen3.8 MoE front end needs gfx1250 pk8, wave32")
     n_groups = L.block_iters
     module_name = (
         f"qwen38_moe_frontend_fd{feat_dim}_r{wmma_rep}_{quant_mode}_{L.native_tag}"
-        f"_u{upw}{'_red' if redundant else ''}"
+        f"_u{upw}{'_red' if redundant else ''}_ri{route_iters}_md{mask_dwords}"
     )
 
     @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
@@ -143,9 +231,11 @@ def build_qwen38_moe_frontend_module(
         grouped_scale: fx.Pointer,
         psum_out: fx.Pointer,  # (EXPERTS,) i32
         rows_out: fx.Pointer,  # (M * SLOTS,) i32
+        ids_scr: fx.Pointer,  # ((clusters - 1) * M * SLOTS,) i32: other clusters' ids
         m: Int32,
         tile_m: Int32,
         shared_scale: fx.Float32,
+        bpc: Int32,
     ):
         i32 = T.i32
         f32 = T.f32
@@ -154,6 +244,9 @@ def build_qwen38_moe_frontend_module(
 
         tid = fx.Uint32(fx.thread_idx.x)
         bid = fx.Uint32(fx.block_idx.x)
+        # Cluster cid's workgroup lbid; clusters are independent (no cross-cluster sync).
+        cid = bid // fx.Uint32(bpc)
+        lbid = bid - cid * fx.Uint32(bpc)
         wave = fx.Uint32(rocdl.readfirstlane(i32, fx.Uint32(tid // WAVE)))
         lane = tid - wave * WAVE
         m_u = fx.Uint32(m)
@@ -192,97 +285,58 @@ def build_qwen38_moe_frontend_module(
         starts = lds.starts.ptr
         ids_lds = lds.ids.ptr
         rows_lds = lds.rows.ptr
-        for j in range_constexpr(MASK_WORDS // BLOCK_THREADS):
+        for j in range_constexpr(N_ROUTED * mask_dwords // BLOCK_THREADS):
             masks[tid + j * BLOCK_THREADS] = c0_i32
 
         # ---- top-k of one token per wave (the Gluon router's route phase) ----
-        if const_expr(redundant):
-            token = wave
-        else:
-            token = bid * WAVES_PER_BLOCK + wave
-        valid = token < m_u
-        # A wave past the last token routes token 0 with its stores masked.
-        token_eff = valid.select(token, fx.Uint32(0))
         l_rsrc = buffer_ops.create_buffer_resource_from_addr(
             fx.Int64(ptrtoint(logits)),
             num_records_bytes=fx.Int32(m) * (LOGIT_STRIDE * 4),
         )
-        row_dw = fx.Int32(token_eff) * LOGIT_STRIDE
-        col0 = fx.Int32(lane) * 16
-        keys = []
-        for q in range_constexpr(4):
-            raw = buffer_ops.buffer_load(
-                l_rsrc, row_dw + col0 + q * 4, vec_width=4, dtype=i32
-            )
-            vec = fx.Vector(raw)
-            for j in range_constexpr(4):
-                bits = fx.Int32(vec[j])
-                # Order-preserving 16-bit code of the BF16 value, -0.0 tied to +0.0;
-                # 65535 - id below it, so the max is the largest logit, lowest id.
-                h = (bits >> 16) & 0xFFFF
-                h = (h == 0x8000).select(c0_i32, h)
-                o = (h >= 0x8000).select(fx.Int32(0xFFFF) - h, h | 0x8000)
-                keys.append(
-                    (o - 0x8000) * 65536 + (fx.Int32(65535 - (q * 4 + j)) - col0)
-                )
-        shared_raw = buffer_ops.buffer_load(
-            l_rsrc, row_dw + N_ROUTED, vec_width=1, dtype=i32
-        )
-        shared_logit = fx.Int32(shared_raw).bitcast(fx.Float32)
-
-        ids_k = []
-        e_k = []
-        denom = fx.Float32(0.0)
-        lmax = None
-        for k in range_constexpr(TOPK):
-            lm = keys[0]
-            for j in range_constexpr(1, 16):
-                lm = fx.max(lm, keys[j])
-            kmax = _wave_max_i32(lm)
-            idx = fx.Int32(65535) - (kmax & 0xFFFF)
-            ob = (kmax >> 16) + 0x8000
-            hb = (ob >= 0x8000).select(ob & 0x7FFF, fx.Int32(0xFFFF) - ob)
-            val = (hb << 16).bitcast(fx.Float32)
-            if const_expr(k == 0):
-                lmax = val
-            e = fx.exp2((val - lmax) * fx.Float32(LOG2E))
-            denom = denom + e
-            ids_k.append(idx)
-            e_k.append(e)
-            if const_expr(k + 1 < TOPK):
-                keys = [(kk == kmax).select(fx.Int32(KEY_DEAD), kk) for kk in keys]
-        inv = fx.Float32(1.0) / denom
-        sig = (
-            fx.Float32(1.0)
-            / (fx.Float32(1.0) + fx.exp2(shared_logit * fx.Float32(-LOG2E)))
-            * shared_scale
-        )
-        my_id = fx.Int32(N_ROUTED)
-        my_w = sig
-        for k in range_constexpr(TOPK):
-            is_k = fx.Int32(lane) == k
-            my_id = is_k.select(ids_k[k], my_id)
-            my_w = is_k.select(e_k[k] * inv, my_w)
-        slot_ok = valid & (lane < SLOTS)
-        store_ok = slot_ok
         if const_expr(redundant):
-            # Every workgroup has all ids; workgroup 0 stores them.
-            store_ok = slot_ok & (bid == 0)
-        route_off = fx.Int32(token_eff) * SLOTS + fx.Int32(lane)
-        ids_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            fx.Int64(ptrtoint(ids_out)), num_records_bytes=n_routes * 4
-        )
+            tokens = [wave]
+        else:
+            tokens = [lbid * WAVES_PER_BLOCK + wave]
+        loaded = [_load_logits(l_rsrc, t, m_u, lane) for t in tokens]
+        routed_tokens = [
+            _route_topk(raws, shared_raw, lane, shared_scale) + (valid, token_eff)
+            for raws, shared_raw, valid, token_eff in loaded
+        ]
         wts_rsrc = buffer_ops.create_buffer_resource_from_addr(
             fx.Int64(ptrtoint(wts_out)), num_records_bytes=n_routes * 4
         )
-        buffer_ops.buffer_store(my_id, ids_rsrc, route_off, mask=store_ok)
-        buffer_ops.buffer_store(my_w, wts_rsrc, route_off, mask=store_ok)
-
         if const_expr(redundant):
-            if slot_ok:
-                ids_lds[route_off] = my_id
+            # Every workgroup has all ids; workgroup 0 stores them.
+            ids_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                fx.Int64(ptrtoint(ids_out)), num_records_bytes=n_routes * 4
+            )
+            for my_id, my_w, valid, token_eff in routed_tokens:
+                slot_ok = valid & (lane < SLOTS)
+                route_off = fx.Int32(token_eff) * SLOTS + fx.Int32(lane)
+                store_ok = slot_ok & (bid == 0)
+                buffer_ops.buffer_store(my_id, ids_rsrc, route_off, mask=store_ok)
+                buffer_ops.buffer_store(my_w, wts_rsrc, route_off, mask=store_ok)
+                if slot_ok:
+                    ids_lds[route_off] = my_id
             gpu.barrier()
         else:
+            my_id, my_w, valid, token_eff = routed_tokens[0]
+            slot_ok = valid & (lane < SLOTS)
+            route_off = fx.Int32(token_eff) * SLOTS + fx.Int32(lane)
+            # Cluster 0 exchanges its ids through ids_out (the output), cluster c > 0
+            # through its own slice c - 1 of ids_scr; only cluster 0 stores the weights.
+            x_base = (cid == 0).select(
+                fx.Int64(ptrtoint(ids_out)),
+                fx.Int64(ptrtoint(ids_scr))
+                + (fx.Int64(cid) - 1) * fx.Int64(n_routes) * 4,
+            )
+            ids_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                x_base, num_records_bytes=n_routes * 4
+            )
+            buffer_ops.buffer_store(my_id, ids_rsrc, route_off, mask=slot_ok)
+            buffer_ops.buffer_store(
+                my_w, wts_rsrc, route_off, mask=slot_ok & (cid == 0)
+            )
             # Publish the ids to the cluster and see the other workgroups'.
             fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Release)
             cluster.cluster_barrier()
@@ -290,7 +344,7 @@ def build_qwen38_moe_frontend_module(
 
         # ---- plan: per-expert token bitmask over all routed (token, expert) pairs ----
         routes = []
-        for it in range_constexpr(ROUTE_ITERS):
+        for it in range_constexpr(route_iters):
             j = fx.Int32(tid) + it * BLOCK_THREADS
             live = j < n_routes
             jc = live.select(j, c0_i32)
@@ -305,7 +359,7 @@ def build_qwen38_moe_frontend_module(
             routed = k_j < TOPK
             if live & routed:
                 _lds_atomic_or_i32(
-                    masks + (e_j * MASK_DWORDS + fx.Int32(t_j >> 5)),
+                    masks + (e_j * mask_dwords + fx.Int32(t_j >> 5)),
                     fx.Int32(1) << fx.Int32(t_j & 31),
                 )
             routes.append((live, jc, e_j, t_j, routed))
@@ -324,9 +378,9 @@ def build_qwen38_moe_frontend_module(
             is_routed = e_q < N_ROUTED
             ec = is_routed.select(e_q, fx.Uint32(0))
             cnt = fx.Uint32(0)
-            for d in range_constexpr(MASK_DWORDS):
+            for d in range_constexpr(mask_dwords):
                 cnt = cnt + fx.Uint32(
-                    fx.ctpop(fx.Int32(masks[ec * MASK_DWORDS + d]))
+                    fx.ctpop(fx.Int32(masks[ec * mask_dwords + d]))
                 )
             cnt = is_routed.select(
                 cnt, (e_q == N_ROUTED).select(m_u, fx.Uint32(0))
@@ -377,8 +431,8 @@ def build_qwen38_moe_frontend_module(
             t_word = t_j >> 5
             below = (fx.Uint32(1) << (t_j & 31)) - 1
             rank = fx.Uint32(0)
-            for d in range_constexpr(MASK_DWORDS):
-                word = fx.Uint32(masks[e_c * MASK_DWORDS + d])
+            for d in range_constexpr(mask_dwords):
+                word = fx.Uint32(masks[e_c * mask_dwords + d])
                 part = (fx.Uint32(d) < t_word).select(
                     word, (fx.Uint32(d) == t_word).select(word & below, fx.Uint32(0))
                 )
@@ -477,9 +531,11 @@ def build_qwen38_moe_frontend_module(
         grouped_scale: fx.Pointer,
         psum_out: fx.Pointer,
         rows_out: fx.Pointer,
+        ids_scr: fx.Pointer,
         m: fx.Int32,
         tile_m: fx.Int32,
         shared_scale: fx.Float32,
+        bpc: fx.Int32,
         blocks: fx.Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
@@ -492,14 +548,16 @@ def build_qwen38_moe_frontend_module(
             grouped_scale,
             psum_out,
             rows_out,
+            ids_scr,
             m,
             tile_m,
             shared_scale,
+            bpc,
         ).launch(
             grid=(fx.Int64(blocks), 1, 1),
             block=(BLOCK_THREADS, 1, 1),
             stream=stream,
-            cluster=(blocks, 1, 1),
+            cluster=(bpc, 1, 1),
         )
 
     launch_frontend.compile_hints = {
@@ -590,11 +648,18 @@ def qwen38_moe_frontend(
     )
     psum = torch.empty(EXPERTS, dtype=torch.int32, device=dev)
     rows_out = torch.empty(numel, dtype=torch.int32, device=dev)
-    upw, blocks, redundant = frontend_launch_shape(
+    upw, bpc, clusters, redundant, route_iters, mask_dwords = frontend_launch_shape(
         m, _quant_layout(feat_dim, quant_mode, wmma_rep).block_iters
     )
+    ids_scr = torch.empty(
+        max(clusters - 1, 1) * numel if not redundant else 1,
+        dtype=torch.int32,
+        device=dev,
+    )
     _run_compiled(
-        build_qwen38_moe_frontend_module(feat_dim, wmma_rep, quant_mode, upw, redundant),
+        build_qwen38_moe_frontend_module(
+            feat_dim, wmma_rep, quant_mode, upw, redundant, route_iters, mask_dwords
+        ),
         ptr_arg(logits),
         ptr_arg(hidden),
         ptr_arg(ids),
@@ -603,10 +668,12 @@ def qwen38_moe_frontend(
         ptr_arg(scale),
         ptr_arg(psum),
         ptr_arg(rows_out),
+        ptr_arg(ids_scr),
         m,
         align,
         float(shared_scale),
-        blocks,
+        bpc,
+        clusters * bpc,
         current_stream_arg(),
     )
     return dict(
