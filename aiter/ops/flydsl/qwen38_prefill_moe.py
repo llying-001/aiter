@@ -3,7 +3,7 @@
 
 """Qwen3.8-Flash-Next grouped MoE at prefill sizes (M > 256 rows) on gfx1250.
 
-Two switches, both off by default, read at call time by ``grouped_moe_gfx1250``:
+Switches, all off by default, read at call time by ``grouped_moe_gfx1250``:
 
 - ``AITER_QWEN38_PREFILL_TOKEN_QUANT``: aiter's compact quant pair for the A1 rows:
   quantize every token's row once, store the payload to all of its routed rows and one
@@ -19,6 +19,9 @@ Two switches, both off by default, read at call time by ``grouped_moe_gfx1250``:
 - ``AITER_QWEN38_PREFILL_REDUCE``: the final gather-reduce as one block per token covering
   its whole row (``kernels/qwen38_prefill_gather_reduce.py``); the generic launch splits a
   2560-wide row into a full block and a quarter-busy one. Bit-equal output.
+- ``AITER_QWEN38_PREFILL_A4W4``: MXFP4 activations (the checkpoint's own quant scheme) for
+  an A8W4 call (``AITER_FORCE_A8W4``) on base gfx1250, which has the FP4 scaled WMMA; the
+  A4W4 tiles come from aiter's tuned grouped table. Not bit-equal: changes precision.
 """
 
 import csv
@@ -50,6 +53,10 @@ def tiles_enabled() -> bool:
 
 def reduce_enabled() -> bool:
     return os.environ.get("AITER_QWEN38_PREFILL_REDUCE", "0") in _TRUTHY
+
+
+def a4w4_enabled() -> bool:
+    return os.environ.get("AITER_QWEN38_PREFILL_A4W4", "0") in _TRUTHY
 
 
 @functools.cache
