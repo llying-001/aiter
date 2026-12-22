@@ -3804,6 +3804,7 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
     row_major_scale: bool = False,
     payload_preshuffled: bool = False,
     tp_psum: bool = False,
+    tp_row_route: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         build_moe_fused_quant_preshuffle_route_ksplit_module,
@@ -3823,19 +3824,22 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
         row_major_scale=row_major_scale,
         payload_preshuffled=payload_preshuffled,
         **({"tp_psum": True} if tp_psum else {}),
+        **({"tp_row_route": True} if tp_row_route else {}),
     )
 
 
 def _routeks_tp_psum_args(device, tp_psum_params: dict):
-    """Routeks operands for the tp_psum prefix: counts in, psum out, no EP stores."""
+    """Routeks operands for the tp_psum prefix: counts in, psum out, and the
+    optional contiguous row -> route map in the ep_rowmap slot."""
     empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
     empty_bf16 = torch.empty(0, dtype=torch.bfloat16, device=device)
+    row_route = tp_psum_params.get("row_route")
     return (
         ptr_arg(tp_psum_params["masked_m"].reshape(-1)),
         ptr_arg(tp_psum_params["psum"].reshape(-1)),
         ptr_arg(empty_bf16),
         ptr_arg(empty_i32),
-        ptr_arg(empty_i32),
+        ptr_arg(row_route.reshape(-1) if row_route is not None else empty_i32),
         int(tp_psum_params["experts"]),
         int(tp_psum_params["tile_m"]),
         1,
@@ -4237,6 +4241,7 @@ def flydsl_moe_fused_quant_preshuffle(
             row_major_scale=row_major_scale,
             payload_preshuffled=payload_preshuffled,
             tp_psum=tp_psum,
+            tp_row_route=tp_psum and tp_psum_params.get("row_route") is not None,
         )
         # Dead-tail skip (EP dynamic token count): routes >= num_valid_routes are
         # padding rows of the dispatch buffer and are not gathered/quantized. When

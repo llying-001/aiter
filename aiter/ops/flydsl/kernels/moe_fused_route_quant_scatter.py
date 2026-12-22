@@ -1695,6 +1695,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
     row_major_scale: bool = False,
     payload_preshuffled: bool = False,
     tp_psum: bool = False,
+    tp_row_route: bool = False,
 ):
     """Route-indexed grouped quant+preshuffle.
 
@@ -1712,7 +1713,12 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
     the scale preshuffle and drops only the quant -- the preshuffle cannot move
     to the sender, because its destination is a function of the grouped row THIS
     rank assigns, which no sender knows.
+
+    ``tp_row_route`` (tp_psum only) also writes the inverse map
+    ``ep_rowmap[contiguous row] = route`` for the decode GEMM2 reduce; rows
+    past an expert's count are left unwritten.
     """
+    assert not tp_row_route or tp_psum, "tp_row_route requires tp_psum"
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
     if payload_preshuffled and (quant_mode != "fp4" or feat_dim % 128):
         raise ValueError("preshuffled payload requires MXFP4 and K divisible by 128")
@@ -1763,6 +1769,7 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
     remap_tag = "_remap" if remap_rows or fuse_ep_psum or tp_psum else ""
     assert not (tp_psum and fuse_ep_psum), "tp_psum and fuse_ep_psum are exclusive"
     psum_tag = "_eppsum" if fuse_ep_psum else ("_tppsum" if tp_psum else "")
+    psum_tag += "_rr" if tp_row_route else ""
     ksplit_tag = "" if ksplit else "_noKS"
     # In the name because it changes what the kernel READS, not just how fast:
     # two builds with the same feat_dim/quant_mode are not interchangeable.
@@ -1997,6 +2004,8 @@ def build_moe_fused_quant_preshuffle_route_ksplit_module(
                 if store_cond:
                     if const_expr(tp_psum):
                         ptr_buf_tensor(row_starts)[route] = row
+                        if const_expr(tp_row_route):
+                            ptr_buf_tensor(ep_rowmap)[row] = fx.Uint32(route)
                     else:
                         rows_t[route] = row
                     if const_expr(fuse_ep_psum):
