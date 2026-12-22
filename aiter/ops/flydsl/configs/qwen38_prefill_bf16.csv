@@ -1,0 +1,6 @@
+gfx,N,K,M_min,M_max,kernel_type,BLOCK_M,BLOCK_N,BLOCK_K,NUM_BUFFERS,num_warps,waves_per_eu,sustained_vs_default
+gfx1250,512,2560,1536,2048,bandwidth_bound,64,128,128,4,4,0,M1536 -18.4% M2048 -17.3%
+gfx1250,512,2560,2049,4096,compute_bound,64,128,128,4,4,0,M2560 -28.4% M3072 -24.0% M4096 -23.9%
+gfx1250,512,2560,4097,8192,compute_bound,128,128,128,4,4,0,M5120 -27.6% M6144 -26.8% M8192 -24.9%
+gfx1250,512,2560,8193,14336,compute_bound,128,128,64,4,4,0,M10240 -17.4% M12288 -15.7% M14336 -13.0%
+gfx1250,512,2560,14337,1048576,compute_bound,256,128,64,4,8,0,M16000 -16.6% M16384 -18.9%
