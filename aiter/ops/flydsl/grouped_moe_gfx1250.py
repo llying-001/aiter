@@ -178,6 +178,23 @@ def _enum_name(value) -> str:
     return str(value)
 
 
+# AITER_QWEN38_A8W4_DECODE_TILES=1: Qwen3.8-Flash-Next A8W4 (FP8 activation) decode
+# tiles, M <= _QWEN38_SMALLM_MAX_M only. The file name stays out of the
+# model_configs/ tuned-file glob, so the table is read only with the switch on.
+_QWEN38_SMALLM_CSV = (
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..",
+        "..",
+        "configs",
+        "model_configs",
+        "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
+    )
+    if os.environ.get("AITER_QWEN38_A8W4_DECODE_TILES", "0") in ("1", "true", "True")
+    else ""
+)
+
+
 def grouped_config_path() -> str:
     """The grouped-GEMM tuning CSVs the tile resolution reads (``os.pathsep``-joined):
     ``AITER_CONFIG_GROUPED_FMOE``, else aiter's configured file."""
@@ -1995,6 +2012,34 @@ def resolve_strict_q_dtype_a(
     return dtypes.fp8
 
 
+_QWEN38_SMALLM_MAX_M = 256
+
+
+@functools.cache
+def _qwen38_smallm_rows():
+    with open(_QWEN38_SMALLM_CSV, newline="") as f:
+        return tuple(csv.DictReader(f))
+
+
+@functools.lru_cache(maxsize=1024)
+def _qwen38_smallm_row(token_count, model_dim, inter_dim, experts, topk, q_dtype_a):
+    """The table row with the smallest token >= token_count for this shape, or None."""
+    best = None
+    for row in _qwen38_smallm_rows():
+        if (
+            int(row["model_dim"]) != model_dim
+            or int(row["inter_dim"]) != inter_dim
+            or int(row["expert"]) != experts
+            or int(row["topk"]) != topk
+            or row["q_dtype_a"] != str(q_dtype_a)
+        ):
+            continue
+        token = int(row["token"])
+        if token >= token_count and (best is None or token < int(best["token"])):
+            best = row
+    return dict(best) if best is not None else None
+
+
 def resolve_tdm_tiles(
     *,
     csv_token_count: int,
@@ -2030,20 +2075,35 @@ def resolve_tdm_tiles(
     current one) leaves it at the default ``True``.
     """
     tile_m, n_warp, num_buffers = 64, 4, 2
-    cfg_row = _find_grouped_config(
-        token_num=_get_padded_m(csv_token_count),
-        split_m=split_m,
-        model_dim=model_dim,
-        inter_dim=inter_dim,
-        experts=experts,
-        topk=topk,
-        activation=activation,
-        dtype=dtype,
-        q_dtype_a=q_dtype_a,
-        q_dtype_w=q_dtype_w,
-        quant_type=quant_type,
-        ep_fused=ep_fused,
-    )
+    cfg_row = None
+    if (
+        _QWEN38_SMALLM_CSV
+        and not ep_fused
+        and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M
+    ):
+        cfg_row = _qwen38_smallm_row(
+            int(csv_token_count),
+            int(model_dim),
+            int(inter_dim),
+            int(experts),
+            int(topk),
+            q_dtype_a,
+        )
+    if cfg_row is None:
+        cfg_row = _find_grouped_config(
+            token_num=_get_padded_m(csv_token_count),
+            split_m=split_m,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            activation=activation,
+            dtype=dtype,
+            q_dtype_a=q_dtype_a,
+            q_dtype_w=q_dtype_w,
+            quant_type=quant_type,
+            ep_fused=ep_fused,
+        )
     if cfg_row is not None:
         tile_m = _as_int(cfg_row.get("tile_m"), tile_m)
         n_warp = _as_int(cfg_row.get("n_warp"), n_warp)
