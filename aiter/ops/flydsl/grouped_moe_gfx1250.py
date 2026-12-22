@@ -287,6 +287,252 @@ def _qwen38_gemm2_reduce(
     return moe_out
 
 
+# AITER_QWEN38_MOE_S12=1 (default off): for decode calls of at most
+# _QWEN38_S12_MAX_TOKENS tokens, GEMM1 (with its requant) and GEMM2 run as one
+# launch (kernels/moe_qwen38_s12_gfx1250.py), one workgroup cluster per m-tile;
+# the result is bit-identical. Calls that do not qualify keep the two launches.
+# AITER_QWEN38_MOE_S12_TILE_N1 / _BUFFERS1 (0: auto) override the GEMM1 tile
+# width and pipeline depth it picks; AITER_QWEN38_MOE_S12_PREFETCH_W2=1 adds an
+# L2 prefetch of each workgroup's GEMM2 weight tile at kernel start (measured
+# 0.3-0.6 us slower at M 1-8, so off).
+_QWEN38_S12_MAX_TOKENS = 8
+_GFX1250_LDS_PER_WGP = 320 * 1024
+
+
+def _qwen38_s12_on() -> bool:
+    return os.environ.get("AITER_QWEN38_MOE_S12", "0") in _TRUTHY_ENV
+
+
+def _s12_stage2_done(*args, **kwargs):
+    """GEMM2 already ran inside the AITER_QWEN38_MOE_S12 launch."""
+    return None
+
+
+@functools.lru_cache(maxsize=64)
+def _qwen38_s12_lds(spec) -> tuple[int, int]:
+    """(LDS bytes, workgroups per cluster) of the S12 kernel for a launch spec."""
+    from aiter.ops.flydsl.kernels.moe_qwen38_s12_gfx1250 import build_s12_tasks
+
+    names = (
+        "N1 K1 tile_m tile_n1 tile_k1 m_warp1 n_warp1 num_buffers1 k_waves1 "
+        "stage1_act quant_wmma_rep waves_per_tensor1 N2 K2 tile_n2 tile_k2 "
+        "m_warp2 n_warp2 num_buffers2 waves_per_tensor2 tdm_as_in_prologue2 "
+        "out_is_f16 a_is_fp4 n_experts next_stage_prefetch tdm_b_th "
+        "lds_soa_load_interleave rolled_drain ds_first_n mma_prio"
+    ).split()
+    geo = build_s12_tasks(**dict(zip(names, spec[: len(names)])))
+    return geo[7], max(geo[5], geo[6])
+
+
+def _qwen38_s12(
+    *,
+    a1_payload,
+    a1_scale,
+    w1_u8,
+    w1s_i32,
+    w2_u8,
+    w2s_i32,
+    psum,
+    token_num,
+    topk,
+    E,
+    model_dim,
+    inter_dim,
+    contiguous_m,
+    align_m,
+    dtype,
+    out_is_f16,
+    a_is_fp4,
+    stage1_act,
+    swiglu_limit,
+    wmma_rep2,
+    tile_m,
+    tile_n,
+    tile_k,
+    m_warp,
+    n_warp,
+    num_buffers,
+    k_waves1,
+    cluster_m,
+    cluster_n,
+    waves_per_tensor_tdm,
+    tile_m2,
+    tile_n2,
+    tile_k2,
+    m_warp2,
+    n_warp2,
+    num_buffers2,
+    k_waves2,
+    cluster_m2,
+    cluster_n2,
+    waves_per_tensor_tdm2,
+    persistent_workers,
+    persistent_workers2,
+    next_stage_prefetch,
+    tdm_as_in_prologue,
+    tdm_b_th,
+    lds_soa_load_interleave,
+    rolled_drain,
+    ds_first_n,
+    mma_prio,
+):
+    """GEMM1 + requant + GEMM2 in one launch; returns ``(a2_payload, a2_scale,
+    grouped_out)``, or None when the call does not qualify (the caller then
+    runs the two launches)."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl.grouped_gemm_mxfp4 import (
+        _select_bool_env,
+        _select_cluster_m,
+        _select_cluster_n,
+        _select_num_waves_per_tensor_tdm,
+        _select_tdm_b_th,
+        resolve_persistent_workers,
+    )
+    from aiter.ops.flydsl.kernels.moe_qwen38_s12_gfx1250 import (
+        MAX_CLUSTER,
+        launch_moe_qwen38_s12,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+    )
+
+    N1 = 2 * inter_dim
+    k_waves1 = int(k_waves1)
+    k_tiles1 = (model_dim + tile_k - 1) // tile_k
+    k_tiles2 = (inter_dim + tile_k2 - 1) // tile_k2
+    if (
+        token_num > _QWEN38_S12_MAX_TOKENS
+        or a_is_fp4
+        or stage1_act not in (1, 2)
+        or dtype not in (torch.bfloat16, torch.float16)
+        or tile_m != tile_m2
+        or tile_m != align_m
+        or contiguous_m % tile_m
+        or N1 % tile_n
+        or model_dim % tile_n2
+        or int(k_waves2) != 1
+        or (k_waves1 > 1 and (model_dim % tile_k or k_tiles1 % k_waves1))
+        or resolve_persistent_workers(1, persistent_workers) != 0
+        or resolve_persistent_workers(2, persistent_workers2) != 0
+        or _select_cluster_n(N1 // tile_n, cluster_n) != 1
+        or _select_cluster_m(cluster_m, 1, True) != 1
+        or _select_cluster_n(model_dim // tile_n2, cluster_n2) != 1
+        or _select_cluster_m(cluster_m2, 1, False) != 1
+    ):
+        return None
+    n_tiles2 = model_dim // tile_n2
+    # GEMM1 narrows to GEMM2's tile count at the same per-wave width, so every
+    # workgroup of the cluster has a tile in both stages.
+    tile_n1, n_warp1 = int(tile_n), int(n_warp)
+    want_n1 = int(os.environ.get("AITER_QWEN38_MOE_S12_TILE_N1", "0"))
+    if not want_n1 and N1 % n_tiles2 == 0:
+        want_n1 = N1 // n_tiles2
+    per_wave = tile_n1 // n_warp1
+    if (
+        want_n1
+        and want_n1 != tile_n1
+        and N1 % want_n1 == 0
+        and want_n1 % 128 == 0
+        and want_n1 % per_wave == 0
+    ):
+        tile_n1, n_warp1 = want_n1, want_n1 // per_wave
+    if max(N1 // tile_n1, n_tiles2) > MAX_CLUSTER:
+        return None
+    if int(m_warp) * n_warp1 * k_waves1 < int(m_warp2) * int(n_warp2):
+        return None
+    nb2 = int(min(num_buffers2, max(1, k_tiles2)))
+    nb1 = int(min(num_buffers, max(1, k_tiles1 // k_waves1)))
+    want_nb1 = int(os.environ.get("AITER_QWEN38_MOE_S12_BUFFERS1", "0"))
+
+    def spec_for(nb):
+        return (
+            int(N1),
+            int(model_dim),
+            int(tile_m),
+            int(tile_n1),
+            int(tile_k),
+            int(m_warp),
+            int(n_warp1),
+            int(nb),
+            int(k_waves1),
+            int(stage1_act),
+            int(wmma_rep2),
+            int(_select_num_waves_per_tensor_tdm(waves_per_tensor_tdm)),
+            int(model_dim),
+            int(inter_dim),
+            int(tile_n2),
+            int(tile_k2),
+            int(m_warp2),
+            int(n_warp2),
+            int(nb2),
+            int(_select_num_waves_per_tensor_tdm(waves_per_tensor_tdm2)),
+            int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+            int(out_is_f16),
+            int(a_is_fp4),
+            int(E),
+            int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
+            int(_select_tdm_b_th(tdm_b_th)),
+            int(lds_soa_load_interleave),
+            int(rolled_drain),
+            int(ds_first_n),
+            int(_select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio)),
+            int(
+                os.environ.get("AITER_QWEN38_MOE_S12_PREFETCH_W2", "0")
+                in _TRUTHY_ENV
+            ),
+        )
+
+    if want_nb1:
+        nb1 = min(want_nb1, nb1)
+    else:
+        # Shallower GEMM1 pipelining until every populated m-tile's cluster
+        # can be resident at once (a populated tile holds at least one route),
+        # while that still lowers the kernel's LDS (GEMM2's arena is a floor).
+        clusters = min(contiguous_m // tile_m, token_num * topk)
+        wgps = max(1, get_cu_num() // 2)
+        while nb1 > 2:
+            lds, width = _qwen38_s12_lds(spec_for(nb1))
+            if clusters * width <= wgps * (_GFX1250_LDS_PER_WGP // lds):
+                break
+            if _qwen38_s12_lds(spec_for(nb1 - 1))[0] >= lds:
+                break
+            nb1 -= 1
+    spec = spec_for(nb1)
+
+    device = a1_payload.device
+    scale_bytes = (inter_dim + 127) // 128 * 4
+    a2_payload = torch.empty(
+        (1, contiguous_m, inter_dim), dtype=torch.uint8, device=device
+    )
+    a2_scale = torch.empty(
+        (1, contiguous_m // wmma_rep2, scale_bytes * wmma_rep2),
+        dtype=torch.uint8,
+        device=device,
+    )
+    grouped_out = torch.empty((1, contiguous_m, model_dim), dtype=dtype, device=device)
+    _run_compiled(
+        launch_moe_qwen38_s12,
+        ptr_arg(grouped_out, fx.Float16 if out_is_f16 else fx.BFloat16),
+        ptr_arg(a2_payload),
+        ptr_arg(a2_scale, fx.Int32),
+        ptr_arg(a1_payload),
+        ptr_arg(w1_u8),
+        ptr_arg(a1_scale, fx.Int32),
+        ptr_arg(w1s_i32, fx.Int32),
+        ptr_arg(w2_u8),
+        ptr_arg(w2s_i32, fx.Int32),
+        ptr_arg(psum),
+        int(contiguous_m),
+        float(swiglu_limit),
+        current_stream_arg(),
+        *spec,
+        specialization_key=spec,
+    )
+    return a2_payload, a2_scale, grouped_out
+
+
 def set_flydsl_dispatch_context(ctx: Stage2ScatterContext | None):
     _MEGA_DISPATCH_TLS.ctx = ctx
 
@@ -1781,7 +2027,76 @@ def _grouped_a8w4_tdm_moe(
     w1_u8 = _grouped_weight_uint8(w1)
     w1s_i32 = w1_scale.reshape(-1).view(torch.int32)
 
-    if _fuse_quant:
+    _s12 = None
+    if (
+        _qwen38_s12_on()
+        and _fuse_quant
+        and not _compact
+        and not enable_ep_scatter
+        and expert_mask is None
+        and _b1 is None
+        and _b2 is None
+        and not a_preshuffled
+        and not _row_major_ascale
+        and not _a1_wire_stride
+        and not _gemm2_m_align
+        and post_gemm2_rms_weight is None
+        and kernel_bench_callable is None
+    ):
+        _s12 = _qwen38_s12(
+            a1_payload=a1_payload,
+            a1_scale=a1_scale,
+            w1_u8=w1_u8,
+            w1s_i32=w1s_i32,
+            w2_u8=_grouped_weight_uint8(w2),
+            w2s_i32=w2_scale.reshape(-1).view(torch.int32),
+            psum=psum,
+            token_num=token_num,
+            topk=topk,
+            E=E,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            contiguous_m=contiguous_m,
+            align_m=_align_m,
+            dtype=dtype,
+            out_is_f16=out_is_f16,
+            a_is_fp4=_a_is_fp4,
+            stage1_act=stage1_act,
+            swiglu_limit=sl,
+            wmma_rep2=wmma_rep2,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            m_warp=m_warp,
+            n_warp=n_warp,
+            num_buffers=num_buffers,
+            k_waves1=k_waves1,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            waves_per_tensor_tdm=waves_per_tensor_tdm,
+            tile_m2=tile_m2,
+            tile_n2=tile_n2,
+            tile_k2=tile_k2,
+            m_warp2=m_warp2,
+            n_warp2=n_warp2,
+            num_buffers2=num_buffers2,
+            k_waves2=k_waves2,
+            cluster_m2=cluster_m2,
+            cluster_n2=cluster_n2,
+            waves_per_tensor_tdm2=waves_per_tensor_tdm2,
+            persistent_workers=persistent_workers,
+            persistent_workers2=persistent_workers2,
+            next_stage_prefetch=next_stage_prefetch,
+            tdm_as_in_prologue=tdm_as_in_prologue,
+            tdm_b_th=tdm_b_th,
+            lds_soa_load_interleave=lds_soa_load_interleave,
+            rolled_drain=rolled_drain,
+            ds_first_n=ds_first_n,
+            mma_prio=mma_prio,
+        )
+    if _s12 is not None:
+        a2_payload, a2_scale, grouped_out = _s12
+    elif _fuse_quant:
         # Pre-allocate MX payload + preshuffled e8m0 scale for gemm1 output.
         # These are written directly by the kernel's fused quant epilogue.
         payload_bytes = inter_dim // 2 if _is_fp4 else inter_dim
@@ -1913,10 +2228,17 @@ def _grouped_a8w4_tdm_moe(
             **_a2_activation_kw,
         )
 
-    grouped_out = torch.empty((1, contiguous_m, model_dim), dtype=dtype, device=device)
+    if _s12 is None:
+        grouped_out = torch.empty(
+            (1, contiguous_m, model_dim), dtype=dtype, device=device
+        )
     w2_u8 = _grouped_weight_uint8(w2)
     w2s_i32 = w2_scale.reshape(-1).view(torch.int32)
-    if _tp_psum_params is not None and "row_route" in _tp_psum_params:
+    if (
+        _s12 is None
+        and _tp_psum_params is not None
+        and "row_route" in _tp_psum_params
+    ):
         _g2r_out = _qwen38_gemm2_reduce(
             grouped_out=grouped_out,
             a2_payload=a2_payload,
@@ -1957,7 +2279,7 @@ def _grouped_a8w4_tdm_moe(
         )
         if _g2r_out is not None:
             return _g2r_out
-    flydsl_grouped_gemm_a8w4_masked(
+    (flydsl_grouped_gemm_a8w4_masked if _s12 is None else _s12_stage2_done)(
         grouped_out,
         a2_payload,
         w2_u8,
