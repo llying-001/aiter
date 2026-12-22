@@ -170,15 +170,15 @@ def launch_moe_gemm2_reduce(
     row_dw = N // 2
     entries = tile_m * topk
     entry_iters = ceildiv(entries, block)
-    # Scratch after the GEMM arena (bytes): the last-arriver mask, the tile
-    # rows' tokens, the job list (tile rows this workgroup reduces), and each
-    # tile row's topk (grouped row, weight bits).
+    # Epilogue scratch in the GEMM arena (bytes): the last-arriver mask, the
+    # tile rows' tokens, the job list (tile rows this workgroup reduces), and
+    # each tile row's topk (grouped row, weight bits).
     off_mask = 0
     off_tok = 16
     off_job = off_tok + 4 * tile_m
     off_rows = off_job + 4 * tile_m
     off_w = off_rows + 4 * entries
-    extra_bytes = off_w + 4 * entries
+    assert off_w + 4 * entries <= layout["arena"]
 
     def set_holders(arena_ptr, meta):
         lds_holder[0] = arena_ptr
@@ -203,17 +203,23 @@ def launch_moe_gemm2_reduce(
             prefetch_kernel_code(block // WAVE)
         smem = fx.SharedAllocator(static=False)
         arena_ptr = smem.allocate(layout["arena"], 128)._ptr
-        ex_ptr = smem.allocate(extra_bytes, 16)._ptr
+        # The scratch reuses the arena, so the kernel keeps the GEMM's LDS
+        # footprint (occupancy): the body's closing barrier comes after every
+        # wave's output-store wait, and nothing reads the arena after it.
         ex = fx.Int64(
-            arith.index_cast(T.i32, fx.index_cast(T.index, fx.ptrtoint(ex_ptr)))
+            arith.index_cast(T.i32, fx.index_cast(T.index, fx.ptrtoint(arena_ptr)))
         )
 
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid % WAVE
         wave = fx.Int32(rocdl.readfirstlane(T.i32, tid // WAVE))
         bid = fx.Int32(fx.block_idx.x)
-        m_tile = bid // n_tiles
-        n_tile = bid - m_tile * n_tiles
+        # Highest m-tiles first: the shared expert (the last expert) holds a
+        # row of every token, and dispatched last it would finish last and own
+        # nearly every reduce job; first, the jobs spread over routed tiles.
+        m_rev = bid // n_tiles
+        n_tile = bid - m_rev * n_tiles
+        m_tile = (fx.Int32(i32_m) + (tile_m - 1)) // tile_m - 1 - m_rev
         blk_m = m_tile * tile_m
 
         psum_t = ptr_buf_tensor(arg_psum)
