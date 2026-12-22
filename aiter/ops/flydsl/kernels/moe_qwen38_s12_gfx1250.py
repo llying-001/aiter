@@ -106,9 +106,12 @@ def build_s12_tasks(
     mma_prio,
     lds_holder=None,
     meta_holder=None,
+    a_ready_holder=None,
 ):
     """The two tile bodies and the launch geometry ``(task1, task2, block,
-    waves1, waves2, n_tiles1, n_tiles2, lds_bytes, attrs)``."""
+    waves1, waves2, n_tiles1, n_tiles2, lds_bytes, attrs)``. With
+    ``a_ready_holder`` the GEMM2 body's A / A-scale waves call its callable
+    before their first A load; its B loads do not wait."""
     common = dict(
         tile_m=tile_m,
         out_is_f16=out_is_f16,
@@ -169,6 +172,7 @@ def build_s12_tasks(
         quant_wmma_rep=1,
         num_waves_per_tensor_tdm=waves_per_tensor2,
         tdm_as_in_prologue=tdm_as_in_prologue2,
+        a_ready=a_ready_holder,
         **common,
     )
     assert N1 % tile_n1 == 0 and N2 % tile_n2 == 0
@@ -239,13 +243,16 @@ def launch_moe_qwen38_s12(
     ds_first_n: Constexpr[int],
     mma_prio: Constexpr[int],
     prefetch_w2: Constexpr[int],
+    w2_early: Constexpr[int],
 ):
     """``arg_out`` is the (contiguous_m, N2) GEMM2 output, ``arg_a2`` /
     ``arg_a2_scale`` the GEMM1 output (fp8 payload, preshuffled e8m0 scales)
     that GEMM2 reads back, ``arg_psum`` the (E,) unpadded expert ends with
     every expert starting on a ``tile_m`` boundary. ``i32_m`` is contiguous_m
     (the launch capacity). ``prefetch_w2``: each workgroup first prefetches
-    its GEMM2 weight tile and scales into L2, so they stream in under GEMM1."""
+    its GEMM2 weight tile and scales into L2, so they stream in under GEMM1.
+    ``w2_early``: GEMM2's weight prologue issues before the cluster wait; only
+    the waves that load A (the GEMM1 rows) wait and acquire."""
     # The preshuffled FP4 B of one expert: N/16 batch rows of 16 x K/2 bytes,
     # so an n-tile is one contiguous run; its e8m0 scales are N/32 rows of
     # K128 x 32 dwords.
@@ -255,6 +262,7 @@ def launch_moe_qwen38_s12(
     assert b2_tile_bytes % LINE == 0 and sb2_tile_bytes % LINE == 0
     lds_holder = [None]
     meta_holder = [None]
+    a_ready_holder = [None] if w2_early else None
     (
         task1,
         task2,
@@ -298,14 +306,23 @@ def launch_moe_qwen38_s12(
         mma_prio=mma_prio,
         lds_holder=lds_holder,
         meta_holder=meta_holder,
+        a_ready_holder=a_ready_holder,
     )
     width = max(n_tiles1, n_tiles2)
+
+    def take_gemm1_rows():
+        cluster.cluster_wait()
+        fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Acquire)
+
+    if w2_early:
+        # Only waves that load A wait; the barrier completes on the signals.
+        a_ready_holder[0] = take_gemm1_rows
 
     @flyc.kernel(
         name=(
             f"moe_qwen38_s12_t{tile_m}_n{tile_n1}x{tile_n2}_w{n_warp1}x{n_warp2}"
             f"_kw{k_waves1}_b{num_buffers1}x{num_buffers2}_K{K1}x{K2}_act{stage1_act}"
-            f"{'_pfw2' if prefetch_w2 else ''}"
+            f"{'_pfw2' if prefetch_w2 else ''}{'_w2early' if w2_early else ''}"
         ),
         known_block_size=[block, 1, 1],
     )
@@ -407,8 +424,11 @@ def launch_moe_qwen38_s12(
         gpu.barrier()
         cluster.cluster_signal_once_per_wg()
         if wave < waves2:
-            cluster.cluster_wait()
-            fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Acquire)
+            if const_expr(not w2_early):
+                cluster.cluster_wait()
+                fx.memory_fence(
+                    syncscope="cluster", ordering=fx.AtomicOrdering.Acquire
+                )
             if has_work & (n_tile < n_tiles2):
                 task2(
                     arg_out,

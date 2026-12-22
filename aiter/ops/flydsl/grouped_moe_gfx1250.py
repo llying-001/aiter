@@ -294,7 +294,8 @@ def _qwen38_gemm2_reduce(
 # AITER_QWEN38_MOE_S12_TILE_N1 / _BUFFERS1 (0: auto) override the GEMM1 tile
 # width and pipeline depth it picks; AITER_QWEN38_MOE_S12_PREFETCH_W2=1 adds an
 # L2 prefetch of each workgroup's GEMM2 weight tile at kernel start (measured
-# 0.3-0.6 us slower at M 1-8, so off).
+# 0.3-0.6 us slower at M 1-8, so off); AITER_QWEN38_MOE_S12_W2_EARLY=0 makes the
+# GEMM2 weight loads wait for the cluster barrier too.
 _QWEN38_S12_MAX_TOKENS = 8
 _GFX1250_LDS_PER_WGP = 320 * 1024
 
@@ -445,6 +446,9 @@ def _qwen38_s12(
     nb2 = int(min(num_buffers2, max(1, k_tiles2)))
     nb1 = int(min(num_buffers, max(1, k_tiles1 // k_waves1)))
     want_nb1 = int(os.environ.get("AITER_QWEN38_MOE_S12_BUFFERS1", "0"))
+    as_prologue2 = int(
+        _select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)
+    )
 
     def spec_for(nb):
         return (
@@ -468,7 +472,7 @@ def _qwen38_s12(
             int(n_warp2),
             int(nb2),
             int(_select_num_waves_per_tensor_tdm(waves_per_tensor_tdm2)),
-            int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+            as_prologue2,
             int(out_is_f16),
             int(a_is_fp4),
             int(E),
@@ -481,6 +485,10 @@ def _qwen38_s12(
             int(
                 os.environ.get("AITER_QWEN38_MOE_S12_PREFETCH_W2", "0")
                 in _TRUTHY_ENV
+            ),
+            int(
+                os.environ.get("AITER_QWEN38_MOE_S12_W2_EARLY", "1") in _TRUTHY_ENV
+                and not as_prologue2
             ),
         )
 
