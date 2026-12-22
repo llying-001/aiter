@@ -16,6 +16,9 @@ Two switches, both off by default, read at call time by ``grouped_moe_gfx1250``:
 - ``AITER_QWEN38_PREFILL_TILES``: expert-GEMM tiles for M > 256 from
   ``configs/qwen38_prefill_grouped_tiles.csv`` (aiter's grouped table has no FP8-activation
   rows for this shape, so prefill otherwise runs the built-in 64x256x128 tile).
+- ``AITER_QWEN38_PREFILL_REDUCE``: the final gather-reduce as one block per token covering
+  its whole row (``kernels/qwen38_prefill_gather_reduce.py``); the generic launch splits a
+  2560-wide row into a full block and a quarter-busy one. Bit-equal output.
 """
 
 import csv
@@ -43,6 +46,10 @@ def token_quant_enabled() -> bool:
 
 def tiles_enabled() -> bool:
     return os.environ.get("AITER_QWEN38_PREFILL_TILES", "0") in _TRUTHY
+
+
+def reduce_enabled() -> bool:
+    return os.environ.get("AITER_QWEN38_PREFILL_REDUCE", "0") in _TRUTHY
 
 
 @functools.cache
@@ -153,3 +160,68 @@ def token_quant(
         scale_k_per_tile=int(tile_k) // 32,
     )
     return payload, scale
+
+
+_REDUCE_OUT_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16"}
+_REDUCE_W_DTYPES = {torch.float32: "f32", torch.bfloat16: "bf16", torch.float16: "f16"}
+
+
+def reduce_supported(grouped_out, topids_to_rows, gather_w, out) -> bool:
+    from aiter.ops.flydsl.kernels.moe_gather_reduce import MAX_GATHER_TOPK
+    from aiter.ops.flydsl.kernels.qwen38_prefill_gather_reduce import row_block_threads
+
+    model_dim = int(grouped_out.shape[-1])
+    return (
+        grouped_out.dim() == 3
+        and grouped_out.dtype in _REDUCE_OUT_DTYPES
+        and gather_w.dtype in _REDUCE_W_DTYPES
+        and topids_to_rows.dim() == 2
+        and topids_to_rows.dtype == torch.int32
+        and tuple(gather_w.shape) == tuple(topids_to_rows.shape)
+        and 0 < int(topids_to_rows.shape[1]) <= MAX_GATHER_TOPK
+        and tuple(out.shape) == (int(topids_to_rows.shape[0]), model_dim)
+        and out.dtype == grouped_out.dtype
+        and out.is_contiguous()
+        and row_block_threads(model_dim) > 0
+    )
+
+
+def gather_reduce(
+    grouped_out: torch.Tensor,  # (E, max_m, model_dim) bf16/f16
+    topids_to_rows: torch.Tensor,  # (token_num, topk) int32 flat grouped rows
+    gather_w: torch.Tensor,  # (token_num, topk) f32/bf16/f16
+    out: torch.Tensor,  # (token_num, model_dim), grouped_out's dtype
+) -> torch.Tensor:
+    """``out[t] = sum_k w[t,k] * grouped[topids_to_rows[t,k]]``, what
+    ``flydsl_moe_gather_reduce`` computes without an addend or EP token cut."""
+    from aiter.ops.flydsl.kernels.qwen38_prefill_gather_reduce import (
+        build_qwen38_prefill_gather_reduce_module,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+    )
+
+    model_dim = int(grouped_out.shape[-1])
+    token_num, topk = (int(v) for v in topids_to_rows.shape)
+    assert reduce_supported(grouped_out, topids_to_rows, gather_w, out)
+    launch = build_qwen38_prefill_gather_reduce_module(
+        model_dim,
+        topk,
+        _REDUCE_OUT_DTYPES[grouped_out.dtype],
+        _REDUCE_W_DTYPES[gather_w.dtype],
+    )
+    rows_flat = grouped_out.contiguous().view(-1, model_dim)
+    route_rows = topids_to_rows.contiguous()
+    route_w = gather_w.contiguous()
+    _run_compiled(
+        launch,
+        ptr_arg(rows_flat),
+        ptr_arg(route_rows),
+        ptr_arg(route_w),
+        ptr_arg(out),
+        token_num,
+        current_stream_arg(),
+    )
+    return out
