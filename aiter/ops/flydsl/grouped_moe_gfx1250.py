@@ -3232,6 +3232,21 @@ def grouped_gemm_gfx1250_a8w4(
         # tokens). The grouped route/GEMM kernels would launch with a zero-sized
         # grid -> hipErrorInvalidValue, so short-circuit to an empty output.
         return torch.zeros((0, model_dim), dtype=dtype, device=device)
+    if (
+        # Prefill (M > 256), AITER_QWEN38_PREFILL_A4W4: MXFP4 activations.
+        is_grouped_a8w4
+        and token_num >= _qwen38_prefill.PREFILL_MIN_M
+        and _qwen38_prefill.a4w4_enabled()
+        and get_gfx() == "gfx1250"
+        and a1_scale is None
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and expert_mask is None
+        and _cctx is None
+        and stage2_scatter is None
+        and not herd_topk
+    ):
+        q_dtype_a = dtypes.fp4x2
+        is_grouped_a4w4, is_grouped_a8w4 = True, False
     # TDM batched kernel dispatch. EP (expert_mask) goes through the same TDM
     # GEMM; its route/quant/gather wiring lives in _grouped_a8w4_tdm_moe.
     # doweight_stage1 is not supported with EP here (the route kernel owns the
