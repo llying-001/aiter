@@ -1995,7 +1995,7 @@ def _grouped_a8w4_tdm_moe(
     elif (
         # Prefill (M > 256), AITER_QWEN38_PREFILL_TOKEN_QUANT: the generic dispatch
         # below would quantize per route (its token paths stop at topk 8).
-        token_num >= _qwen38_prefill.PREFILL_MIN_M
+        token_num >= _qwen38_prefill.TOKEN_QUANT_MIN_M
         and _qwen38_prefill.token_quant_enabled()
         and 8 < int(topk) <= 16
         and _qwen38_prefill.token_quant_supported(model_dim, wmma_rep, _quant_mode)
