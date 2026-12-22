@@ -3803,6 +3803,7 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
     fuse_ep_psum: bool = False,
     row_major_scale: bool = False,
     payload_preshuffled: bool = False,
+    tp_psum: bool = False,
 ):
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         build_moe_fused_quant_preshuffle_route_ksplit_module,
@@ -3821,6 +3822,25 @@ def _get_compiled_fused_quant_preshuffle_route_ksplit(
         fuse_ep_psum=fuse_ep_psum,
         row_major_scale=row_major_scale,
         payload_preshuffled=payload_preshuffled,
+        **({"tp_psum": True} if tp_psum else {}),
+    )
+
+
+def _routeks_tp_psum_args(device, tp_psum_params: dict):
+    """Routeks operands for the tp_psum prefix: counts in, psum out, no EP stores."""
+    empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+    empty_bf16 = torch.empty(0, dtype=torch.bfloat16, device=device)
+    return (
+        ptr_arg(tp_psum_params["masked_m"].reshape(-1)),
+        ptr_arg(tp_psum_params["psum"].reshape(-1)),
+        ptr_arg(empty_bf16),
+        ptr_arg(empty_i32),
+        ptr_arg(empty_i32),
+        int(tp_psum_params["experts"]),
+        int(tp_psum_params["tile_m"]),
+        1,
+        1,
+        1,
     )
 
 
@@ -3879,6 +3899,7 @@ def flydsl_moe_fused_quant_preshuffle(
     # this map with -1 for padding; the compact-scale path writes it instead.
     row_to_token: torch.Tensor | None = None,
     ep_psum_params: dict | None = None,
+    tp_psum_params: dict | None = None,
     # Prequantized full-row path only. Writes e8m0 as (row, K/32) instead of
     # the interleaved GEMM layout. The caller must launch gemm1 with
     # row_major_ascale=1. Unsupported with A-preshuffled payloads or quantization.
@@ -4055,12 +4076,24 @@ def flydsl_moe_fused_quant_preshuffle(
         else:
             row_starts_i32 = masked_m
             route_max_m_arg = 1
+        tp_psum = tp_psum_params is not None
+        if tp_psum:
+            if fuse_ep_psum or remap_rows:
+                raise ValueError("tp_psum excludes ep_psum fusion and row_starts")
+            if int(tp_psum_params["experts"]) > 1024:
+                raise ValueError("tp_psum supports at most 1024 experts")
+            if tp_psum_params["masked_m"].numel() < 1024:
+                raise ValueError("tp_psum reads 1024 counts (zero past the experts)")
+            route_max_m_arg = int(tp_psum_params["route_max_m"])
+            # The contiguous rows land here; topids_to_rows keeps the masked ones.
+            row_starts_i32 = tp_psum_params["rows_out"].reshape(-1)
         token_num = numel // int(source_topk) if source_topk > 0 else 0
         use_token_multidest = (
             not prequantized
             and not payload_preshuffled
             and not remap_rows
             and not fuse_ep_psum
+            and not tp_psum
             and num_valid_routes is None
             and 1 < int(source_topk) <= _TOKEN_MULTIDEST_MAX_TOPK
             and token_num >= _TOKEN_MULTIDEST_MIN_TOKENS
@@ -4203,6 +4236,7 @@ def flydsl_moe_fused_quant_preshuffle(
             fuse_ep_psum=fuse_ep_psum,
             row_major_scale=row_major_scale,
             payload_preshuffled=payload_preshuffled,
+            tp_psum=tp_psum,
         )
         # Dead-tail skip (EP dynamic token count): routes >= num_valid_routes are
         # padding rows of the dispatch buffer and are not gathered/quantized. When
@@ -4229,7 +4263,11 @@ def flydsl_moe_fused_quant_preshuffle(
             ptr_arg(
                 prequantized_scale.view(-1) if prequantized else out_scale.view(-1)
             ),
-            *_routeks_ep_psum_args(device, ep_psum_params),
+            *(
+                _routeks_tp_psum_args(device, tp_psum_params)
+                if tp_psum
+                else _routeks_ep_psum_args(device, ep_psum_params)
+            ),
             grid_blocks,
             current_stream_arg(),
         )
