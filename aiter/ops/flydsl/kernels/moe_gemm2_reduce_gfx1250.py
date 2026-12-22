@@ -24,6 +24,7 @@ contiguous row (no dropped routes), experts start on ``tile_m`` boundaries,
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import arith, const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Constexpr, T
 
@@ -31,7 +32,7 @@ from . import buffer_ops
 from . import communication_ops_utils as comm_ops
 from .gemm_common_gfx1250 import INST_PREFETCH, prefetch_kernel_code
 from .kernels_common import ceildiv
-from .moe_gather_reduce import _pack_pair_from_f32, _unpack_pair_to_f32
+from .moe_gather_reduce import _unpack_pair_to_f32
 from .mxfp4_preshuffle_gfx1250_tdm import (
     AITER_FLYDSL_MOE_EXPERT_SCHEDULING_MODE,
     build_gemm_a8w4_tdm_task,
@@ -41,12 +42,35 @@ from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
     ptr_buf_tensor,
 )
+from .tensor_shim import _to_raw as _raw
 
 #: gfx12 CPol SCOPE field (bits [4:3]); the same encoding for TDM and buffer ops.
 SCOPE_DEV = 2 << 3
 WAVE = 32
 MAX_TOPK = 16
 LANE_DW = 4
+
+
+def _add_pack_pair_bf16(acc_lo, p_lo, acc_hi, p_hi):
+    """bf16x2 of ``acc + p``, each rounded once from the exact sum.
+
+    ``moe_gather_reduce`` compiles its last route step plus the bf16 cast to
+    ``v_fma_mix{lo,hi}_bf16 acc, 1.0, w*x`` (one rounding, not f32 then bf16);
+    the same instructions keep this epilogue bit-identical to it. The hazard
+    recognizer does not see VALU writes inside inline asm, so the trailing
+    va_vdst wait is what keeps a VMEM store of the result from reading it early.
+    """
+    return fx.Uint32(
+        llvm.inline_asm(
+            T.i32,
+            [_raw(acc_lo), _raw(p_lo), _raw(acc_hi), _raw(p_hi)],
+            "v_fma_mixlo_bf16 $0, $1, 1.0, $2 op_sel_hi:[0,0,0]\n\t"
+            "v_fma_mixhi_bf16 $0, $3, 1.0, $4 op_sel_hi:[0,0,0]\n\t"
+            "s_wait_alu depctr_va_vdst(0)",
+            "=&v,v,v,v,v",
+            has_side_effects=False,
+        )
+    )
 
 
 @flyc.jit
@@ -355,6 +379,7 @@ def launch_moe_gemm2_reduce(
                         )
                     # Same op sequence as moe_gather_reduce (split_k=1).
                     acc = [fx.Float32(0.0) for _ in range(2 * LANE_DW)]
+                    packed = [None] * LANE_DW
                     for k in range_constexpr(topk):
                         for q in range_constexpr(LANE_DW):
                             lo_f32, hi_f32 = _unpack_pair_to_f32(
@@ -362,12 +387,16 @@ def launch_moe_gemm2_reduce(
                             )
                             red_lo = fx.Float32(0.0) + lo_f32
                             red_hi = fx.Float32(0.0) + hi_f32
-                            acc[2 * q] = acc[2 * q] + ws[k] * red_lo
-                            acc[2 * q + 1] = acc[2 * q + 1] + ws[k] * red_hi
-                    packed = [
-                        _pack_pair_from_f32(acc[2 * q], acc[2 * q + 1], "bf16")
-                        for q in range(LANE_DW)
-                    ]
+                            if const_expr(k + 1 < topk):
+                                acc[2 * q] = acc[2 * q] + ws[k] * red_lo
+                                acc[2 * q + 1] = acc[2 * q + 1] + ws[k] * red_hi
+                            else:
+                                packed[q] = _add_pack_pair_bf16(
+                                    acc[2 * q],
+                                    ws[k] * red_lo,
+                                    acc[2 * q + 1],
+                                    ws[k] * red_hi,
+                                )
                     buffer_ops.buffer_store(
                         fx.Vector.from_elements(packed, fx.Uint32),
                         out_rsrc,
