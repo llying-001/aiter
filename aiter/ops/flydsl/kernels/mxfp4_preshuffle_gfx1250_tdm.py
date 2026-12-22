@@ -258,6 +258,7 @@ def build_gemm_a8w4_tdm_task(
     mma_prio=0,
     out_preshuffled=None,
     out_store_cpol=0,
+    explicit_k_waves=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -314,6 +315,10 @@ def build_gemm_a8w4_tdm_task(
     - ``out_store_cpol``: CPol bits of the output TDM store. The decode GEMM2
       reduce (``moe_gemm2_reduce_gfx1250``) passes SCOPE_DEV so other
       workgroups can read the tile back from L2 in the same launch.
+    - ``explicit_k_waves``: lets ``k_waves > 1`` run as an explicit-tile
+      persistent body (one tile per call, ``lds_base`` holding
+      ``layout["arena_total"]`` bytes); the Qwen3.8 decode stage-1 + stage-2
+      kernel (``moe_qwen38_s12_gfx1250``) runs the split-K decode GEMM1 so.
     """
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
     # v_wmma_scale_f32_32x16x128_f4 is illegal there: LLVM only prints
@@ -389,7 +394,13 @@ def build_gemm_a8w4_tdm_task(
     if k_waves > 1:
         if K_TILES % k_waves or K % tile_k:
             raise ValueError(f"k_waves={k_waves} must divide K tiles of K={K}/{tile_k}")
-        if persistent_workers or cluster_m > 1 or cluster_n > 1:
+        if explicit_k_waves:
+            assert explicit_tile and lds_base is not None
+        if (
+            (persistent_workers and not explicit_k_waves)
+            or cluster_m > 1
+            or cluster_n > 1
+        ):
             raise ValueError("k_waves needs a plain (non-persistent, unclustered) grid")
         if enable_ep_scatter or tdm_as_in_prologue:
             raise ValueError("k_waves does not support EP scatter or the As prologue")
@@ -1023,6 +1034,15 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(lds_base is not None):
             # The enclosing kernel owns the only SharedAllocator.
             base_ptr = lds_base[0]
+            if const_expr(explicit_k_waves and k_waves > 1):
+                base_ptr = fx.inttoptr(
+                    fx.PointerType.get(
+                        elem_ty=fx.Int8.ir_type,
+                        address_space=fx.AddressSpace.Shared,
+                        alignment=16,
+                    ),
+                    fx.Int32(fx.ptrtoint(base_ptr)) + k_group * GROUP_ARENA_B,
+                )
         else:
             # static=False (one dyn-shared base) only where a second region is
             # needed, so the non-scatter path keeps its per-leaf static allocation.
@@ -3132,6 +3152,7 @@ def build_gemm_a8w4_tdm_task(
     layout = {
         "kernel_attrs": kernel_attrs,
         "arena": ARENA_B,
+        "arena_total": GROUP_ARENA_B * k_waves if k_waves > 1 else ARENA_B,
         "pitch": PITCH,
         "prologue_stages": _pro_stages,
         "c_ep_off": C_OFF,
