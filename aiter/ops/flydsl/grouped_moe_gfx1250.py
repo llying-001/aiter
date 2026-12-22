@@ -1269,6 +1269,9 @@ def _grouped_a8w4_tdm_moe(
             "True",
         )
         _presort = _take_qwen38_presort(topk_ids, E, _align_m)
+        if a_preshuffled:
+            # The preshuffled-A quant path does not read tp_psum_params: route here.
+            _presort = None
         if _presort is not None:
             # Router-provided masked rows (slot + expert * route_max_m) and counts:
             # the quant kernel derives the starts and writes psum; the GEMMs locate
