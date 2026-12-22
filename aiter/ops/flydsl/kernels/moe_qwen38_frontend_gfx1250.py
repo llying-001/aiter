@@ -21,9 +21,10 @@ Routing: with ``redundant`` (M <= 8) every workgroup is its own cluster, routes 
 itself (wave = token) and keeps the ids in LDS; otherwise a cluster has ceil(M / 8) workgroups,
 its wave ``8 b + w`` routes token ``8 b + w`` and stores the ids to the cluster's exchange slice,
 and one cluster barrier publishes them. Every cluster thus routes all M tokens. Plan, in every
-workgroup from all ids (sized for M at build time): a per-expert token bitmask (LDS atomic OR), counts by popcount,
-the tile-aligned prefix, and the row of (token, expert) = start + popcount of the expert's bits
-below the token. Rows are thus in token order inside an expert and the same in every workgroup,
+workgroup from all ids (sized for M at build time): a per-expert token bitmask (LDS atomic OR)
+and one barrier; then every wave on its own: counts by popcount, the tile-aligned prefix, and
+the row of (token, expert) = start + popcount of the expert's bits below the token for the 11
+routes of its quant token. Rows are thus in token order inside an expert and the same in every workgroup,
 with no global atomics or counters; a row's GEMM result does not depend on its position, so the
 MoE output equals the served path's. Quant: the M x 10 (token, K group) units are spread one
 per wave over all clusters' waves; each wave loads its unit's hidden slice at kernel start, so
@@ -74,13 +75,14 @@ MAX_TOKENS = MAX_WAVES
 REDUNDANT_TOKENS = WAVES_PER_BLOCK
 MASK_DWORDS = MAX_TOKENS // 32
 MASK_WORDS = N_ROUTED * MASK_DWORDS
-SCAN_EXPERTS = 4 * BLOCK_THREADS
+# Every wave scans the routed experts itself, EXPERTS_PER_LANE consecutive ones per lane.
+EXPERTS_PER_LANE = N_ROUTED // WAVE
 MAX_ROUTES = MAX_TOKENS * SLOTS
 ROUTE_ITERS = -(-MAX_ROUTES // BLOCK_THREADS)
 KEY_DEAD = -2147483647
 LOG2E = 1.4426950408889634
 
-assert MASK_WORDS % BLOCK_THREADS == 0 and SCAN_EXPERTS >= EXPERTS
+assert MASK_WORDS % BLOCK_THREADS == 0 and EXPERTS_PER_LANE * WAVE == N_ROUTED
 
 
 @fx.struct
@@ -88,10 +90,11 @@ class _FrontendStorage:
     # bit t % 32 of masks[e * mask_dwords + t // 32]: token t routes to routed expert e
     # (mask_dwords = ceil(M / 32) of the build, at most MASK_DWORDS).
     masks: fx.Array[fx.Int32, MASK_WORDS, 16]
-    wave_sums: fx.Array[fx.Int32, WAVES_PER_BLOCK, 16]
-    starts: fx.Array[fx.Int32, SCAN_EXPERTS, 16]
+    # ids[t * 11 + k]: expert of slot k of token t (all M tokens, in every workgroup).
     ids: fx.Array[fx.Int32, MAX_ROUTES, 16]
-    rows: fx.Array[fx.Int32, MAX_ROUTES, 16]
+    # starts[w * 512 + e]: tile-aligned start of routed expert e, written and read only by
+    # wave w (each wave runs the same scan, so no barrier is needed after it).
+    starts: fx.Array[fx.Int32, WAVES_PER_BLOCK * N_ROUTED, 16]
 
 
 def _lds_atomic_or_i32(ptr, value):
@@ -109,6 +112,20 @@ def _wave_max_i32(x):
     for dist in (16, 8, 4, 2, 1):
         x = fx.max(x, x.shuffle_xor(fx.Int32(dist), fx.Int32(WAVE)))
     return x
+
+
+def _rank_below(masks, e, t, mask_dwords):
+    """Tokens below token ``t`` routed to routed expert ``e``: its row within the expert."""
+    t_word = t >> 5
+    below = (fx.Uint32(1) << (t & 31)) - 1
+    rank = fx.Uint32(0)
+    for d in range_constexpr(mask_dwords):
+        word = fx.Uint32(masks[e * mask_dwords + d])
+        part = (fx.Uint32(d) < t_word).select(
+            word, (fx.Uint32(d) == t_word).select(word & below, fx.Uint32(0))
+        )
+        rank = rank + fx.Uint32(fx.ctpop(fx.Int32(part)))
+    return rank
 
 
 def _load_logits(l_rsrc, token, m_u, lane):
@@ -279,16 +296,8 @@ def build_qwen38_moe_frontend_module(
                 )
             )
 
-        lds = fx.SharedAllocator().allocate(_FrontendStorage).peek()
-        masks = lds.masks.ptr
-        wave_sums = lds.wave_sums.ptr
-        starts = lds.starts.ptr
-        ids_lds = lds.ids.ptr
-        rows_lds = lds.rows.ptr
-        for j in range_constexpr(N_ROUTED * mask_dwords // BLOCK_THREADS):
-            masks[tid + j * BLOCK_THREADS] = c0_i32
-
-        # ---- top-k of one token per wave (the Gluon router's route phase) ----
+        # This wave's logits, issued before the first barrier (which waits for every
+        # outstanding load).
         l_rsrc = buffer_ops.create_buffer_resource_from_addr(
             fx.Int64(ptrtoint(logits)),
             num_records_bytes=fx.Int32(m) * (LOGIT_STRIDE * 4),
@@ -298,6 +307,18 @@ def build_qwen38_moe_frontend_module(
         else:
             tokens = [lbid * WAVES_PER_BLOCK + wave]
         loaded = [_load_logits(l_rsrc, t, m_u, lane) for t in tokens]
+
+        lds = fx.SharedAllocator().allocate(_FrontendStorage).peek()
+        masks = lds.masks.ptr
+        ids_lds = lds.ids.ptr
+        starts = lds.starts.ptr
+        for j in range_constexpr(N_ROUTED * mask_dwords // BLOCK_THREADS):
+            masks[tid + j * BLOCK_THREADS] = c0_i32
+        if const_expr(redundant):
+            # The routing lanes set their tokens' mask bits right after the top-k.
+            gpu.barrier()
+
+        # ---- top-k of one token per wave (the Gluon router's route phase) ----
         routed_tokens = [
             _route_topk(raws, shared_raw, lane, shared_scale) + (valid, token_eff)
             for raws, shared_raw, valid, token_eff in loaded
@@ -318,6 +339,11 @@ def build_qwen38_moe_frontend_module(
                 buffer_ops.buffer_store(my_w, wts_rsrc, route_off, mask=store_ok)
                 if slot_ok:
                     ids_lds[route_off] = my_id
+                if valid & (lane < TOPK):
+                    _lds_atomic_or_i32(
+                        masks + (my_id * mask_dwords + fx.Int32(token_eff >> 5)),
+                        fx.Int32(1) << fx.Int32(token_eff & 31),
+                    )
             gpu.barrier()
         else:
             my_id, my_w, valid, token_eff = routed_tokens[0]
@@ -342,113 +368,89 @@ def build_qwen38_moe_frontend_module(
             cluster.cluster_barrier()
             fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Acquire)
 
-        # ---- plan: per-expert token bitmask over all routed (token, expert) pairs ----
-        routes = []
-        for it in range_constexpr(route_iters):
-            j = fx.Int32(tid) + it * BLOCK_THREADS
-            live = j < n_routes
-            jc = live.select(j, c0_i32)
-            if const_expr(redundant):
-                e_j = fx.Int32(ids_lds[jc])
-            else:
+            # All ids into LDS and the per-expert token bitmask.
+            for it in range_constexpr(route_iters):
+                j = fx.Int32(tid) + it * BLOCK_THREADS
+                live = j < n_routes
+                jc = live.select(j, c0_i32)
                 e_j = fx.Int32(
                     buffer_ops.buffer_load(ids_rsrc, jc, vec_width=1, dtype=i32)
                 )
-            t_j = fx.Uint32(jc) // SLOTS
-            k_j = fx.Uint32(jc) - t_j * SLOTS
-            routed = k_j < TOPK
-            if live & routed:
-                _lds_atomic_or_i32(
-                    masks + (e_j * mask_dwords + fx.Int32(t_j >> 5)),
-                    fx.Int32(1) << fx.Int32(t_j & 31),
-                )
-            routes.append((live, jc, e_j, t_j, routed))
-        gpu.barrier()
+                t_j = fx.Uint32(jc) // SLOTS
+                k_j = fx.Uint32(jc) - t_j * SLOTS
+                if live:
+                    ids_lds[jc] = e_j
+                if live & (k_j < TOPK):
+                    _lds_atomic_or_i32(
+                        masks + (e_j * mask_dwords + fx.Int32(t_j >> 5)),
+                        fx.Int32(1) << fx.Int32(t_j & 31),
+                    )
+            gpu.barrier()
 
-        # Counts and the tile-aligned exclusive prefix: the tp_psum scan of the
-        # quant kernel (thread t owns experts 4t..4t+3), with the counts from the
-        # masks; the shared expert takes one row per token.
-        tile_v = fx.Uint32(tile_m)
-        tile_minus_1 = tile_v - 1
-        e_base = tid * 4
+        # ---- plan: every wave scans the routed experts itself (lane l: experts l + 32 i, so
+        # the mask reads are bank-conflict free) into its own starts slice: counts from the
+        # masks, the tile-aligned exclusive prefix of the tp_psum scan; the shared expert
+        # follows the routed ones, one row per token.
+        # tile_m is a power of two (host-checked): round up by mask.
+        tile_mask = fx.Uint32(tile_m) - 1
+        tile_floor = fx.Uint32(0) - fx.Uint32(tile_m)
+        w_starts = starts + fx.Int32(wave * N_ROUTED)
         counts = []
         aligned = []
-        for q in range_constexpr(4):
-            e_q = e_base + q
-            is_routed = e_q < N_ROUTED
-            ec = is_routed.select(e_q, fx.Uint32(0))
+        for i in range_constexpr(EXPERTS_PER_LANE):
             cnt = fx.Uint32(0)
             for d in range_constexpr(mask_dwords):
                 cnt = cnt + fx.Uint32(
-                    fx.ctpop(fx.Int32(masks[ec * mask_dwords + d]))
+                    fx.ctpop(fx.Int32(masks[(lane + i * WAVE) * mask_dwords + d]))
                 )
-            cnt = is_routed.select(
-                cnt, (e_q == N_ROUTED).select(m_u, fx.Uint32(0))
-            )
             counts.append(cnt)
-            aligned.append(fx.Int32((cnt + tile_minus_1) // tile_v * tile_v))
-        t_sum = aligned[0] + aligned[1] + aligned[2] + aligned[3]
-        t_wave = tid // WAVE
-        t_lane = tid - t_wave * WAVE
-        inclusive = t_sum
+            aligned.append(fx.Int32((cnt + tile_mask) & tile_floor))
+        # Expert order is i-major: one wave scan per i (a butterfly of xor shuffles, which
+        # lower to DPP; shuffle_up would be an LDS round trip per step), whose block total
+        # ends up in every lane, plus the running total of the rows before expert 32 i.
+        inclusive = list(aligned)
+        totals = list(aligned)
         for offset in range_constexpr(1, WAVE):
             if const_expr((offset & (offset - 1)) != 0):
                 continue
-            prev = fx.shuffle_up(inclusive, offset, WAVE)
-            inclusive = inclusive + (t_lane >= fx.Uint32(offset)).select(
-                prev, fx.Int32(0)
-            )
-        if t_lane == fx.Uint32(WAVE - 1):
-            wave_sums[t_wave] = inclusive
-        gpu.barrier()
-        before = fx.Int32(0)
-        if t_lane < t_wave:
-            before = wave_sums[t_lane]
-        for offset in range_constexpr(1, WAVE):
-            if const_expr((offset & (offset - 1)) != 0):
-                continue
-            before = before + fx.shuffle_xor(before, offset, WAVE)
-        start = before + inclusive - t_sum
-        e_start = [
-            start,
-            start + aligned[0],
-            start + aligned[0] + aligned[1],
-            start + aligned[0] + aligned[1] + aligned[2],
-        ]
-        for q in range_constexpr(4):
-            starts[e_base + q] = e_start[q]
-        if bid == 0:
+            upper = (lane & fx.Uint32(offset)) != fx.Uint32(0)
+            for i in range_constexpr(EXPERTS_PER_LANE):
+                peer = fx.shuffle_xor(totals[i], offset, WAVE)
+                inclusive[i] = inclusive[i] + upper.select(peer, fx.Int32(0))
+                totals[i] = totals[i] + peer
+        base = fx.Int32(0)
+        e_start = []
+        for i in range_constexpr(EXPERTS_PER_LANE):
+            e_start.append(base + inclusive[i] - aligned[i])
+            base = base + totals[i]
+        shared_start = base
+        for i in range_constexpr(EXPERTS_PER_LANE):
+            w_starts[lane + i * WAVE] = e_start[i]
+        if (bid == 0) & (wave == 0):
             p_t = ptr_buf_tensor(psum_out)
-            for q in range_constexpr(4):
-                if e_base + q < fx.Uint32(EXPERTS):
-                    p_t[e_base + q] = e_start[q] + fx.Int32(counts[q])
-        gpu.barrier()
+            for i in range_constexpr(EXPERTS_PER_LANE):
+                p_t[lane + i * WAVE] = e_start[i] + fx.Int32(counts[i])
+            if lane == 0:
+                p_t[N_ROUTED] = shared_start + fx.Int32(m)
+        # Other lanes of this wave read these starts below (LDS runs in order within a
+        # wave); the fence only keeps the compiler from hoisting those reads.
+        fx.memory_fence(syncscope="wavefront", ordering=fx.AtomicOrdering.AcqRel)
 
-        # ---- every route's contiguous row, into LDS (and rows_out from workgroup 0) ----
-        r_t = ptr_buf_tensor(rows_out)
-        for live, jc, e_j, t_j, routed in routes:
-            e_c = routed.select(fx.Uint32(e_j), fx.Uint32(0))
-            t_word = t_j >> 5
-            below = (fx.Uint32(1) << (t_j & 31)) - 1
-            rank = fx.Uint32(0)
-            for d in range_constexpr(mask_dwords):
-                word = fx.Uint32(masks[e_c * mask_dwords + d])
-                part = (fx.Uint32(d) < t_word).select(
-                    word, (fx.Uint32(d) == t_word).select(word & below, fx.Uint32(0))
-                )
-                rank = rank + fx.Uint32(fx.ctpop(fx.Int32(part)))
-            row = routed.select(
-                fx.Uint32(starts[e_c]) + rank, fx.Uint32(starts[N_ROUTED]) + t_j
-            )
-            if live:
-                rows_lds[jc] = fx.Int32(row)
-                if bid == 0:
-                    r_t[jc] = fx.Int32(row)
-        gpu.barrier()
-
+        # ---- the 11 rows of this wave's quant token: lane k computes row k ----
+        k_own = (lane < SLOTS).select(lane, fx.Uint32(SLOTS - 1))
+        own_routed = k_own < TOPK
+        e_own = own_routed.select(
+            fx.Uint32(ids_lds[q_tok * SLOTS + k_own]), fx.Uint32(0)
+        )
+        row_own = own_routed.select(
+            fx.Uint32(w_starts[e_own]) + _rank_below(masks, e_own, q_tok, mask_dwords),
+            fx.Uint32(shared_start) + q_tok,
+        )
         # ---- quant: each unit's K group to its token's 11 rows ----
         rows = [
-            fx.Uint32(rocdl.readfirstlane(i32, fx.Int32(rows_lds[q_tok * SLOTS + k])))
+            fx.Uint32(
+                rocdl.readlane(i32, fx.Int32(row_own).ir_value(), fx.Int32(k).ir_value())
+            )
             for k in range_constexpr(SLOTS)
         ]
         scales = [
@@ -520,6 +522,22 @@ def build_qwen38_moe_frontend_module(
             hidden_slot_bytes=0,
         )
         _emit_quant_block_loop(qc)
+
+        # ---- rows_out: one route per thread of the grid (at least 320 M threads >= 11 M) ----
+        j = fx.Int32(bid * BLOCK_THREADS + tid)
+        live = j < n_routes
+        jc = live.select(j, c0_i32)
+        t_j = fx.Uint32(jc) // SLOTS
+        k_j = fx.Uint32(jc) - t_j * SLOTS
+        routed = k_j < TOPK
+        e_c = routed.select(fx.Uint32(ids_lds[jc]), fx.Uint32(0))
+        row = routed.select(
+            fx.Uint32(w_starts[e_c]) + _rank_below(masks, e_c, t_j, mask_dwords),
+            fx.Uint32(shared_start) + t_j,
+        )
+        if live:
+            r_t = ptr_buf_tensor(rows_out)
+            r_t[jc] = fx.Int32(row)
 
     @flyc.jit
     def launch_frontend(
@@ -634,6 +652,7 @@ def qwen38_moe_frontend(
     assert hidden.dtype == torch.bfloat16 and hidden.is_contiguous()
     assert logits.dtype == torch.float32 and tuple(logits.shape) == (m, LOGIT_STRIDE)
     assert contiguous_m % (16 * wmma_rep) == 0
+    assert align & (align - 1) == 0, f"row alignment {align} must be a power of two"
     dev = hidden.device
     numel = m * SLOTS
     # Padded like the Gluon router's ids, for consumers that read whole 1024 blocks.
