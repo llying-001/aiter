@@ -1994,10 +1994,11 @@ def _grouped_a8w4_tdm_moe(
         a1_scale = _tp_psum_params["fe"]["scale"]
     elif (
         # Prefill (M > 256), AITER_QWEN38_PREFILL_TOKEN_QUANT: the generic dispatch
-        # below would quantize per route (its token path stops at topk 8).
+        # below would quantize per route (its token paths stop at topk 8).
         token_num >= _qwen38_prefill.PREFILL_MIN_M
         and _qwen38_prefill.token_quant_enabled()
         and 8 < int(topk) <= 16
+        and _qwen38_prefill.token_quant_supported(model_dim, wmma_rep, _quant_mode)
         and not herd_topk
         and not _prequantized
         and not a_preshuffled
@@ -2017,6 +2018,7 @@ def _grouped_a8w4_tdm_moe(
             contiguous_m=contiguous_m,
             wmma_rep=wmma_rep,
             quant_mode=_quant_mode,
+            tile_k=tile_k,
         )
     else:
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
