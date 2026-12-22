@@ -2014,6 +2014,16 @@ def _grouped_a8w4_tdm_moe(
     epi = None if _is_ep else _take_output_epilogue(token_num, model_dim, moe_out.dtype)
     if epi is not None and epi.before is not None:
         epi.before()
+    if (
+        # Prefill (M > 256), AITER_QWEN38_PREFILL_REDUCE: one block per token.
+        token_num >= _qwen38_prefill.PREFILL_MIN_M
+        and _qwen38_prefill.reduce_enabled()
+        and not _is_ep
+        and epi is None
+        and _qwen38_prefill.reduce_supported(grouped_out, topids_to_rows, gather_w, moe_out)
+    ):
+        _qwen38_prefill.gather_reduce(grouped_out, topids_to_rows, gather_w, moe_out)
+        return moe_out
     flydsl_moe_gather_reduce(
         grouped_out,
         topids_to_rows,
