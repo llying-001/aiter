@@ -178,20 +178,16 @@ def _enum_name(value) -> str:
     return str(value)
 
 
-# AITER_QWEN38_A8W4_DECODE_TILES=1: Qwen3.8-Flash-Next A8W4 (FP8 activation) decode
-# tiles, M <= _QWEN38_SMALLM_MAX_M only. The file name stays out of the
-# model_configs/ tuned-file glob, so the table is read only with the switch on.
-_QWEN38_SMALLM_CSV = (
-    os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "..",
-        "..",
-        "configs",
-        "model_configs",
-        "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
-    )
-    if os.environ.get("AITER_QWEN38_A8W4_DECODE_TILES", "0") in ("1", "true", "True")
-    else ""
+# Qwen3.8-Flash-Next A8W4 (FP8 activation) decode tiles, M <= _QWEN38_SMALLM_MAX_M only,
+# taken where every key column equals the call's (the shape, the dtypes, gfx and cu_num;
+# _qwen38_smallm_row). The file name stays out of the model_configs/ tuned-file glob.
+_QWEN38_SMALLM_CSV = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..",
+    "..",
+    "configs",
+    "model_configs",
+    "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
 )
 
 
@@ -2094,22 +2090,19 @@ def _take_qwen38_presort(topk_ids, experts, align_m):
 
 @functools.cache
 def _qwen38_smallm_rows():
+    if not os.path.exists(_QWEN38_SMALLM_CSV):
+        return ()
     with open(_QWEN38_SMALLM_CSV, newline="") as f:
         return tuple(csv.DictReader(f))
 
 
 @functools.lru_cache(maxsize=1024)
-def _qwen38_smallm_row(token_count, model_dim, inter_dim, experts, topk, q_dtype_a):
-    """The table row with the smallest token >= token_count for this shape, or None."""
+def _qwen38_smallm_row(token_count, keys):
+    """The table row with the smallest token >= token_count whose columns equal ``keys``
+    ((column, value) pairs), or None."""
     best = None
     for row in _qwen38_smallm_rows():
-        if (
-            int(row["model_dim"]) != model_dim
-            or int(row["inter_dim"]) != inter_dim
-            or int(row["expert"]) != experts
-            or int(row["topk"]) != topk
-            or row["q_dtype_a"] != str(q_dtype_a)
-        ):
+        if any(row.get(k, "").strip() != v for k, v in keys):
             continue
         token = int(row["token"])
         if token >= token_count and (best is None or token < int(best["token"])):
@@ -2153,18 +2146,25 @@ def resolve_tdm_tiles(
     """
     tile_m, n_warp, num_buffers = 64, 4, 2
     cfg_row = None
-    if (
-        _QWEN38_SMALLM_CSV
-        and not ep_fused
-        and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M
-    ):
+    if not ep_fused and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
+        from aiter.jit.utils.chip_info import get_cu_num
+
         cfg_row = _qwen38_smallm_row(
             int(csv_token_count),
-            int(model_dim),
-            int(inter_dim),
-            int(experts),
-            int(topk),
-            q_dtype_a,
+            (
+                ("gfx", base_gfx_arch(str(get_gfx()))),
+                ("cu_num", str(get_cu_num())),
+                ("model_dim", str(int(model_dim))),
+                ("inter_dim", str(int(inter_dim))),
+                ("expert", str(int(experts))),
+                ("topk", str(int(topk))),
+                ("act_type", _enum_name(activation)),
+                ("dtype", _dtype_name(dtype)),
+                ("q_dtype_a", str(q_dtype_a)),
+                ("q_dtype_w", str(q_dtype_w)),
+                ("q_type", _enum_name(quant_type)),
+                ("ep_fused", "0"),
+            ),
         )
     if cfg_row is None:
         cfg_row = _find_grouped_config(
@@ -2744,21 +2744,14 @@ def _get_compiled_route_psum_fused(emit_aux: bool = True):
 # are both one slot per lane.
 _FUSED_ROUTE_PSUM_MAX_NUMEL = 2048
 _FUSED_ROUTE_PSUM_MAX_EXPERTS = 512
-# AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1 adds a 1024-lane build of the kernel for
-# 512 < E <= 1024 (Qwen3.8-Flash-Next: 512 routed + 1 shared expert).
-_FUSED_ROUTE_PSUM_WIDE = os.environ.get("AITER_MOE_FUSED_ROUTE_PSUM_WIDE", "0") in (
-    "1",
-    "true",
-    "True",
-)
 
 
 def _fused_route_psum_max_experts() -> int:
-    if _FUSED_ROUTE_PSUM_WIDE:
-        from aiter.ops.flydsl.kernels.moe_route_psum_wide import WIDE_ROUTE_EXPERTS
+    # A 1024-lane build of the kernel takes 512 < E <= 1024 (Qwen3.8-Flash-Next: 512
+    # routed + 1 shared expert), with the same outputs as the split launches.
+    from aiter.ops.flydsl.kernels.moe_route_psum_wide import WIDE_ROUTE_EXPERTS
 
-        return WIDE_ROUTE_EXPERTS
-    return _FUSED_ROUTE_PSUM_MAX_EXPERTS
+    return WIDE_ROUTE_EXPERTS
 
 
 @functools.cache
