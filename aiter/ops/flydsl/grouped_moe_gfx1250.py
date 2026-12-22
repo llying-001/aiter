@@ -112,6 +112,173 @@ def _take_output_epilogue(
     return epi
 
 
+def _output_epilogue_pending(token_num: int, model_dim: int, dtype) -> bool:
+    """Whether ``_take_output_epilogue`` would hand out an epilogue (not taken)."""
+    epi = getattr(_OUTPUT_EPILOGUE_TLS, "value", None)
+    if epi is None or epi.consumed:
+        return False
+    a = epi.addend
+    return (
+        a.shape == (token_num, model_dim)
+        and a.dtype == dtype
+        and a.is_contiguous()
+        and dtype in (torch.bfloat16, torch.float16)
+    )
+
+
+# AITER_QWEN38_GEMM2_REDUCE=1 (default off): on the tp_psum decode path, GEMM2
+# and the weighted gather-reduce run as one launch
+# (kernels/moe_gemm2_reduce_gfx1250.py); the quant kernel then also writes the
+# contiguous row -> route map. Calls that do not qualify keep the two kernels.
+_G2R_COUNTERS = {}
+_G2R_COUNTER_CAP = 1 << 15
+
+
+def _qwen38_gemm2_reduce_on() -> bool:
+    return os.environ.get("AITER_QWEN38_GEMM2_REDUCE", "0") in _TRUTHY_ENV
+
+
+def _g2r_counters(device, n: int):
+    """The (token, n-tile) arrival counters: zeroed once, outside any graph
+    capture, and returned to zero by every launch. None if not allocated yet
+    while capturing."""
+    buf = _G2R_COUNTERS.get(device)
+    if buf is None:
+        if n > _G2R_COUNTER_CAP or torch.cuda.is_current_stream_capturing():
+            return None
+        buf = torch.zeros(_G2R_COUNTER_CAP, dtype=torch.int32, device=device)
+        _G2R_COUNTERS[device] = buf
+    return buf if n <= buf.numel() else None
+
+
+def _qwen38_gemm2_reduce(
+    *,
+    grouped_out,
+    a2_payload,
+    a2_scale,
+    w2_u8,
+    w2s_i32,
+    psum,
+    row_route,
+    topids_to_rows,
+    topk_weight,
+    output,
+    token_num,
+    topk,
+    E,
+    model_dim,
+    inter_dim,
+    contiguous_m,
+    align_m,
+    a_is_fp4,
+    tile_m2,
+    tile_n2,
+    tile_k2,
+    m_warp2,
+    n_warp2,
+    num_buffers2,
+    cluster_m2,
+    cluster_n2,
+    waves_per_tensor_tdm2,
+    next_stage_prefetch,
+    tdm_as_in_prologue,
+    tdm_b_th,
+    lds_soa_load_interleave,
+    rolled_drain,
+    ds_first_n,
+    mma_prio,
+    persistent_workers2,
+    k_waves2,
+):
+    """GEMM2 + gather-reduce in one launch; returns moe_out, or None when the
+    call does not qualify (the caller then runs the separate kernels)."""
+    from aiter.ops.flydsl.grouped_gemm_mxfp4 import (
+        _select_bool_env,
+        _select_cluster_m,
+        _select_cluster_n,
+        _select_num_waves_per_tensor_tdm,
+        _select_tdm_b_th,
+        resolve_persistent_workers,
+    )
+    from aiter.ops.flydsl.kernels.moe_gemm2_reduce_gfx1250 import (
+        MAX_TOPK,
+        launch_moe_gemm2_reduce,
+    )
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+    )
+
+    n_tiles = model_dim // tile_n2
+    if (
+        grouped_out.dtype != torch.bfloat16
+        or topk_weight.dtype != torch.float32
+        or topk > MAX_TOPK
+        or tile_m2 != align_m
+        or tile_m2 > 32
+        or model_dim % tile_n2
+        or (tile_n2 // 2) % 128
+        or k_waves2 != 1
+        or resolve_persistent_workers(2, persistent_workers2) != 0
+        or _select_cluster_n(n_tiles, cluster_n2) != 1
+        or _select_cluster_m(cluster_m2, 1, False) != 1
+        or _output_epilogue_pending(token_num, model_dim, grouped_out.dtype)
+    ):
+        return None
+    counters = _g2r_counters(grouped_out.device, token_num * n_tiles)
+    if counters is None:
+        return None
+    moe_out = (
+        torch.empty(
+            (token_num, model_dim), dtype=grouped_out.dtype, device=grouped_out.device
+        )
+        if output is None
+        else output
+    )
+    k_tiles = (inter_dim + tile_k2 - 1) // tile_k2
+    spec = (
+        int(model_dim),
+        int(inter_dim),
+        int(tile_m2),
+        int(tile_n2),
+        int(tile_k2),
+        int(m_warp2),
+        int(n_warp2),
+        int(min(num_buffers2, max(1, k_tiles))),
+        int(a_is_fp4),
+        int(E),
+        int(topk),
+        int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
+        int(_select_num_waves_per_tensor_tdm(waves_per_tensor_tdm2)),
+        int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+        int(_select_tdm_b_th(tdm_b_th)),
+        int(lds_soa_load_interleave),
+        int(rolled_drain),
+        int(ds_first_n),
+        int(_select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio)),
+    )
+    _run_compiled(
+        launch_moe_gemm2_reduce,
+        ptr_arg(grouped_out, fx.BFloat16),
+        ptr_arg(a2_payload),
+        ptr_arg(w2_u8),
+        ptr_arg(a2_scale, fx.Int32),
+        ptr_arg(w2s_i32, fx.Int32),
+        ptr_arg(psum),
+        ptr_arg(row_route),
+        ptr_arg(topids_to_rows),
+        ptr_arg(topk_weight),
+        ptr_arg(moe_out, fx.BFloat16),
+        ptr_arg(counters),
+        int(contiguous_m),
+        current_stream_arg(),
+        *spec,
+        specialization_key=spec,
+    )
+    return moe_out
+
+
 def set_flydsl_dispatch_context(ctx: Stage2ScatterContext | None):
     _MEGA_DISPATCH_TLS.ctx = ctx
 
@@ -1287,6 +1454,16 @@ def _grouped_a8w4_tdm_moe(
                 "tile_m": _align_m,
                 "route_max_m": int(_presort["route_max_m"]),
             }
+            if (
+                _qwen38_gemm2_reduce_on()
+                and not doweight_stage1
+                and bias2 is None
+                and post_gemm2_rms_weight is None
+                and kernel_bench_callable is None
+            ):
+                _tp_psum_params["row_route"] = torch.empty(
+                    contiguous_m, dtype=torch.int32, device=device
+                )
             _m_expert_tile_map = None
         else:
             _masked_m, topids_to_rows, psum, _m_expert_tile_map = (
@@ -1706,6 +1883,47 @@ def _grouped_a8w4_tdm_moe(
     grouped_out = torch.empty((1, contiguous_m, model_dim), dtype=dtype, device=device)
     w2_u8 = _grouped_weight_uint8(w2)
     w2s_i32 = w2_scale.reshape(-1).view(torch.int32)
+    if _tp_psum_params is not None and "row_route" in _tp_psum_params:
+        _g2r_out = _qwen38_gemm2_reduce(
+            grouped_out=grouped_out,
+            a2_payload=a2_payload,
+            a2_scale=a2_scale,
+            w2_u8=w2_u8,
+            w2s_i32=w2s_i32,
+            psum=psum,
+            row_route=_tp_psum_params["row_route"],
+            topids_to_rows=topids_to_rows,
+            topk_weight=topk_weight.contiguous(),
+            output=output,
+            token_num=token_num,
+            topk=topk,
+            E=E,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            contiguous_m=contiguous_m,
+            align_m=_align_m,
+            a_is_fp4=_a_is_fp4,
+            tile_m2=tile_m2,
+            tile_n2=tile_n2,
+            tile_k2=tile_k2,
+            m_warp2=m_warp2,
+            n_warp2=n_warp2,
+            num_buffers2=num_buffers2,
+            cluster_m2=cluster_m2,
+            cluster_n2=cluster_n2,
+            waves_per_tensor_tdm2=waves_per_tensor_tdm2,
+            next_stage_prefetch=next_stage_prefetch,
+            tdm_as_in_prologue=tdm_as_in_prologue,
+            tdm_b_th=tdm_b_th,
+            lds_soa_load_interleave=lds_soa_load_interleave,
+            rolled_drain=rolled_drain,
+            ds_first_n=ds_first_n,
+            mma_prio=mma_prio,
+            persistent_workers2=persistent_workers2,
+            k_waves2=k_waves2,
+        )
+        if _g2r_out is not None:
+            return _g2r_out
     flydsl_grouped_gemm_a8w4_masked(
         grouped_out,
         a2_payload,
