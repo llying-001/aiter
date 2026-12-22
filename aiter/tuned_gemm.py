@@ -308,6 +308,18 @@ def get_GEMM_A16W16_config(
     config = get_GEMM_A16W16_tuned_config(
         M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num
     )
+    if (
+        config is None
+        and M > 256
+        and gfx == "gfx1250"
+        and os.environ.get("AITER_QWEN38_PREFILL_BF16", "0")
+        in ("1", "true", "True", "yes", "YES")
+    ):
+        from aiter.ops.flydsl import qwen38_prefill_bf16
+
+        config = qwen38_prefill_bf16.tuned_config(
+            M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx
+        )
     if config is None:
         default_config = {}
         if bpreshuffle:
