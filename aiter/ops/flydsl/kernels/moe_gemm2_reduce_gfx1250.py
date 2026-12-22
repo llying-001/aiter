@@ -312,9 +312,10 @@ def launch_moe_gemm2_reduce(
             )
             # One job per wave at a time: a token's n-slice, topk rows deep.
             for jb in range(wave, njobs, num_waves):
+                job_off = off_job + fx.Int32(jb) * 4
                 job_row = fx.Int32(
                     rocdl.readfirstlane(
-                        T.i32, comm_ops.load_i32_lds(ex + fx.Int64(off_job + jb * 4))
+                        T.i32, comm_ops.load_i32_lds(ex + fx.Int64(job_off))
                     )
                 )
                 tok = fx.Int32(
