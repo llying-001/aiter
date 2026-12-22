@@ -27,6 +27,8 @@ import torch
 _TRUTHY = ("1", "true", "True", "yes", "YES")
 
 PREFILL_MIN_M = 257
+# Below ~350 tokens the per-route kernel is still a little faster than the compact pair.
+TOKEN_QUANT_MIN_M = 512
 
 _TILES_CSV = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
