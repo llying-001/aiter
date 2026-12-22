@@ -21,7 +21,8 @@ Switches, all off by default, read at call time by ``grouped_moe_gfx1250``:
   2560-wide row into a full block and a quarter-busy one. Bit-equal output.
 - ``AITER_QWEN38_PREFILL_A4W4``: MXFP4 activations (the checkpoint's own quant scheme) for
   an A8W4 call (``AITER_FORCE_A8W4``) on base gfx1250, which has the FP4 scaled WMMA; the
-  A4W4 tiles come from aiter's tuned grouped table. Not bit-equal: changes precision.
+  A4W4 tiles come from aiter's tuned grouped table of this model, read directly. Not
+  bit-equal: changes precision.
 """
 
 import csv
@@ -41,6 +42,17 @@ _TILES_CSV = os.path.join(
     "configs",
     "qwen38_prefill_grouped_tiles.csv",
 )
+# aiter's tuned grouped table of this model. sglang sets AITER_CONFIG_GROUPED_FMOE to a
+# file of its own on gfx1250 (rocm_muse_spark/mxfp4_moe.py, imported with the model
+# registry), which hides this table from the generic lookup in the server.
+_A4W4_TILES_CSV = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..",
+    "..",
+    "configs",
+    "model_configs",
+    "qwen38_flash_next_gfx1250_tuned_grouped_fmoe.csv",
+)
 
 
 def token_quant_enabled() -> bool:
@@ -59,20 +71,26 @@ def a4w4_enabled() -> bool:
     return os.environ.get("AITER_QWEN38_PREFILL_A4W4", "0") in _TRUTHY
 
 
+def tiles_csv(fp4_activations: bool) -> str:
+    """The table ``tiles_row`` reads: aiter's tuned one for an A4W4 call under
+    ``AITER_QWEN38_PREFILL_A4W4``, else ``AITER_QWEN38_PREFILL_TILES``'s own."""
+    return _A4W4_TILES_CSV if fp4_activations and a4w4_enabled() else _TILES_CSV
+
+
 @functools.cache
-def _tile_rows():
-    if not os.path.exists(_TILES_CSV):
+def _tile_rows(path: str):
+    if not os.path.exists(path):
         return ()
-    with open(_TILES_CSV, newline="") as f:
+    with open(path, newline="") as f:
         return tuple(csv.DictReader(f))
 
 
 @functools.lru_cache(maxsize=256)
-def tiles_row(token_count: int, keys: tuple) -> dict | None:
-    """The table row with the smallest token >= token_count (else the largest token)
+def tiles_row(token_count: int, keys: tuple, path: str = _TILES_CSV) -> dict | None:
+    """The row of ``path`` with the smallest token >= token_count (else the largest token)
     whose key columns equal ``keys`` ((column, value) pairs), or None."""
     best = largest = None
-    for row in _tile_rows():
+    for row in _tile_rows(path):
         if any(row.get(k, "").strip() != v for k, v in keys):
             continue
         token = int(row["token"])
