@@ -31,6 +31,7 @@ from aiter.jit.utils.build_targets import base_gfx_arch
 # gfx1250-strict a4w4 fallback on another GPU and skip it on an MI450 A0. Same
 # aliasing as aiter/ops/gemm_op_a8w8.py and aiter/ops/gemm_op_a4w4.py.
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
+from aiter.ops.flydsl import qwen38_prefill_moe as _qwen38_prefill
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.kernels.tensor_shim import (
     _run_compiled,
@@ -1991,6 +1992,32 @@ def _grouped_a8w4_tdm_moe(
     elif _tp_psum_params is not None and "fe" in _tp_psum_params:
         a1_payload = _tp_psum_params["fe"]["payload"]
         a1_scale = _tp_psum_params["fe"]["scale"]
+    elif (
+        # Prefill (M > 256), AITER_QWEN38_PREFILL_TOKEN_QUANT: the generic dispatch
+        # below would quantize per route (its token path stops at topk 8).
+        token_num >= _qwen38_prefill.PREFILL_MIN_M
+        and _qwen38_prefill.token_quant_enabled()
+        and 8 < int(topk) <= 16
+        and not herd_topk
+        and not _prequantized
+        and not a_preshuffled
+        and _ep_nvr is None
+        and ep_psum_params is None
+        and _tp_psum_params is None
+        and _row_to_token is None
+        and not _row_major_a1
+        and topids_to_rows is not None
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        a1_payload, a1_scale = _qwen38_prefill.token_quant(
+            hidden_states.reshape(token_num, _src_width),
+            topids_to_rows,
+            token_num=token_num,
+            topk=int(topk),
+            contiguous_m=contiguous_m,
+            wmma_rep=wmma_rep,
+            quant_mode=_quant_mode,
+        )
     else:
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
             hidden_states.reshape(1, token_num, _src_width),
@@ -2771,6 +2798,29 @@ def resolve_tdm_tiles(
             int(topk),
             q_dtype_a,
             _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type),
+        )
+    elif (
+        not ep_fused
+        and int(csv_token_count) > _QWEN38_SMALLM_MAX_M
+        and _qwen38_prefill.tiles_enabled()
+    ):
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        cfg_row = _qwen38_prefill.tiles_row(
+            int(csv_token_count),
+            (
+                ("gfx", base_gfx_arch(str(get_gfx()))),
+                ("cu_num", str(get_cu_num())),
+                ("model_dim", str(int(model_dim))),
+                ("inter_dim", str(int(inter_dim))),
+                ("expert", str(int(experts))),
+                ("topk", str(int(topk))),
+                ("act_type", _enum_name(activation)),
+                ("dtype", _dtype_name(dtype)),
+                ("q_dtype_a", str(q_dtype_a)),
+                ("q_dtype_w", str(q_dtype_w)),
+                ("q_type", _enum_name(quant_type)),
+            ),
         )
     if cfg_row is None:
         cfg_row = _find_grouped_config(
