@@ -1256,6 +1256,7 @@ def _grouped_a8w4_tdm_moe(
         and os.environ.get("AITER_TDM_FUSE_PSUM_QUANT", "1") in ("1", "true", "True")
     )
     ep_psum_params = None
+    _tp_psum_params = None
     _m_expert_tile_map = None
     if _compact:
         psum = stage2_scatter.compact_psum
@@ -1271,14 +1272,34 @@ def _grouped_a8w4_tdm_moe(
             "true",
             "True",
         )
-        _masked_m, topids_to_rows, psum, _m_expert_tile_map = fused_route_psum_remap(
-            topk_ids,
-            E,
-            max_m,
-            _align_m,
-            expert_tile_m=min(tile_m, tile_m2),
-            emit_aux=emit_route_aux,
-        )
+        _presort = _take_qwen38_presort(topk_ids, E, _align_m)
+        if _presort is not None:
+            # Router-provided masked rows (slot + expert * route_max_m) and counts:
+            # the quant kernel derives the starts and writes psum; the GEMMs locate
+            # their experts by psum search.
+            _masked_m = None
+            topids_to_rows = _presort["rows"].view(token_num, topk)
+            psum = torch.empty(E, dtype=torch.int32, device=topk_ids.device)
+            _tp_psum_params = {
+                "masked_m": _presort["counts"],
+                "psum": psum,
+                "rows_out": torch.empty_like(topids_to_rows),
+                "experts": E,
+                "tile_m": _align_m,
+                "route_max_m": int(_presort["route_max_m"]),
+            }
+            _m_expert_tile_map = None
+        else:
+            _masked_m, topids_to_rows, psum, _m_expert_tile_map = (
+                fused_route_psum_remap(
+                    topk_ids,
+                    E,
+                    max_m,
+                    _align_m,
+                    expert_tile_m=min(tile_m, tile_m2),
+                    emit_aux=emit_route_aux,
+                )
+            )
     elif _fuse_psum_quant:
         # The remapper's scan and ep_rowmap scatter ride the quant kernel:
         # every workgroup re-derives the (E,) prefix in LDS, so this launch
@@ -1442,6 +1463,7 @@ def _grouped_a8w4_tdm_moe(
     # dummy topk_ids, so its token count cannot size a per-token scale buffer.
     _compact_ascale = (
         not _compact
+        and _tp_psum_params is None
         and not _prequantized
         and not a_preshuffled
         and _ep_nvr is None
@@ -1521,12 +1543,15 @@ def _grouped_a8w4_tdm_moe(
             out_scale=_compact_ascale_buf,
             row_to_token=_row_to_token,
             ep_psum_params=ep_psum_params,
+            tp_psum_params=_tp_psum_params,
             row_major_scale=_row_major_a1,
             payload_preshuffled=a_preshuffled,
             clear_counter=(
                 _g2l_counter if _apre_route_fold and _direct_ep_mask else None
             ),
         )
+        if _tp_psum_params is not None:
+            topids_to_rows = _tp_psum_params["rows_out"]
         if _compact_ascale:
             a1_scale = flydsl_moe_scatter_preshuffle_scale(
                 _compact_ascale_buf,
@@ -2013,6 +2038,58 @@ def resolve_strict_q_dtype_a(
 
 
 _QWEN38_SMALLM_MAX_M = 256
+
+# SGLang's fused Qwen3.8 router (SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM) claims the
+# route slots itself and hands the masked rows (slot + expert * route_max_m) and the
+# per-expert counts to the next grouped MoE call on this thread; that call then skips its
+# route + psum launch and its quant kernel derives the expert starts (tp_psum). The
+# caller clears the registration after the call. CUDA-graph replay keeps whatever the
+# capture did.
+_QWEN38_PRESORT = threading.local()
+
+
+def register_qwen38_presort(aux: dict | None) -> None:
+    """``aux``: kind "masked", topk_ids (the tensor the call will get), rows (masked,
+    M * topk int32), counts (1024 int32, zero past the experts), route_max_m, align,
+    experts. None clears it."""
+    _QWEN38_PRESORT.aux = aux
+
+
+def qwen38_presort_tiles(token_num: int, q_dtype_a) -> tuple[int, int]:
+    """(row alignment, fine expert tile) the Qwen3.8-Flash-Next grouped MoE call uses at
+    ``token_num`` rows, for a caller that builds the route layout."""
+    _, tdm_kw = resolve_tdm_tiles(
+        csv_token_count=token_num,
+        split_m=None,
+        model_dim=2560,
+        inter_dim=640,
+        experts=513,
+        topk=11,
+        activation=ActivationType.Silu,
+        dtype=dtypes.bf16,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=dtypes.fp4x2,
+        quant_type=QuantType.per_1x32,
+        ep_fused=False,
+    )
+    tile_m = tdm_kw.get("tile_m", TDM_TILE_M)
+    tile_m2 = tdm_kw.get("tile_m2", tile_m)
+    return max(tile_m, tile_m2), min(tile_m, tile_m2)
+
+
+def _take_qwen38_presort(topk_ids, experts, align_m):
+    aux = getattr(_QWEN38_PRESORT, "aux", None)
+    _QWEN38_PRESORT.aux = None
+    if (
+        aux is None
+        or aux["topk_ids"].data_ptr() != topk_ids.data_ptr()
+        or tuple(aux["topk_ids"].shape) != tuple(topk_ids.shape)
+        or int(aux["experts"]) != int(experts)
+        or int(aux["align"]) != int(align_m)
+        or aux.get("kind") != "masked"
+    ):
+        return None
+    return aux
 
 
 @functools.cache
