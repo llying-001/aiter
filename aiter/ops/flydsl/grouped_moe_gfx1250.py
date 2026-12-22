@@ -2814,7 +2814,10 @@ def resolve_tdm_tiles(
     elif (
         not ep_fused
         and int(csv_token_count) > _QWEN38_SMALLM_MAX_M
-        and _qwen38_prefill.tiles_enabled()
+        and (
+            _qwen38_prefill.tiles_enabled()
+            or (_qwen38_prefill.a4w4_enabled() and q_dtype_a == dtypes.fp4x2)
+        )
     ):
         from aiter.jit.utils.chip_info import get_cu_num
 
@@ -2833,6 +2836,7 @@ def resolve_tdm_tiles(
                 ("q_dtype_w", str(q_dtype_w)),
                 ("q_type", _enum_name(quant_type)),
             ),
+            _qwen38_prefill.tiles_csv(q_dtype_a == dtypes.fp4x2),
         )
     if cfg_row is None:
         cfg_row = _find_grouped_config(
