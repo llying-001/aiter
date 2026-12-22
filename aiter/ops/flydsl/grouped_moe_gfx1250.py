@@ -138,6 +138,14 @@ def _qwen38_gemm2_reduce_on() -> bool:
     return os.environ.get("AITER_QWEN38_GEMM2_REDUCE", "0") in _TRUTHY_ENV
 
 
+# AITER_QWEN38_MOE_FRONTEND=1 (default off): accept a presort of kind "fe" from the
+# Qwen3.8 decode front end (kernels/moe_qwen38_frontend_gfx1250.py), which already
+# wrote the quantized A rows, psum and rows; the quant kernel is then skipped. A
+# front end built for another geometry falls back to the route + psum path.
+def _qwen38_frontend_on() -> bool:
+    return os.environ.get("AITER_QWEN38_MOE_FRONTEND", "0") in _TRUTHY_ENV
+
+
 def _g2r_counters(device, n: int):
     """The (token, n-tile) arrival counters: zeroed once, outside any graph
     capture, and returned to zero by every launch. None if not allocated yet
@@ -1439,7 +1447,28 @@ def _grouped_a8w4_tdm_moe(
         if a_preshuffled:
             # The preshuffled-A quant path does not read tp_psum_params: route here.
             _presort = None
-        if _presort is not None:
+        if (
+            _presort is not None
+            and _presort.get("kind") == "fe"
+            # The front end's rows only stand in for this call's quant if they
+            # were built from these rows with this call's A layout.
+            and (
+                data_format == "fp4"
+                or a1_scale is not None
+                or hidden_states.dtype != torch.bfloat16
+                or hidden_states.data_ptr() != int(_presort["hidden_ptr"])
+                or int(_presort["wmma_rep"]) != int(wmma_rep)
+                or int(_presort["contiguous_m"]) != int(contiguous_m)
+            )
+        ):
+            _presort = None
+        if _presort is not None and _presort.get("kind") == "fe":
+            _masked_m = None
+            topids_to_rows = _presort["rows_out"].view(token_num, topk)
+            psum = _presort["psum"]
+            _tp_psum_params = {"fe": _presort, "psum": psum, "rows_out": topids_to_rows}
+            _m_expert_tile_map = None
+        elif _presort is not None:
             # Router-provided masked rows (slot + expert * route_max_m) and counts:
             # the quant kernel derives the starts and writes psum; the GEMMs locate
             # their experts by psum search.
@@ -1704,6 +1733,9 @@ def _grouped_a8w4_tdm_moe(
             max_tok=int(stage2_scatter.max_tokens_per_rank),
             slot_stride=int(stage2_scatter.max_tokens_per_rank) * int(topk),
         )
+    elif _tp_psum_params is not None and "fe" in _tp_psum_params:
+        a1_payload = _tp_psum_params["fe"]["payload"]
+        a1_scale = _tp_psum_params["fe"]["scale"]
     else:
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
             hidden_states.reshape(1, token_num, _src_width),
@@ -2303,7 +2335,7 @@ def _take_qwen38_presort(topk_ids, experts, align_m):
         or tuple(aux["topk_ids"].shape) != tuple(topk_ids.shape)
         or int(aux["experts"]) != int(experts)
         or int(aux["align"]) != int(align_m)
-        or aux.get("kind") != "masked"
+        or aux.get("kind") not in (("masked", "fe") if _qwen38_frontend_on() else ("masked",))
     ):
         return None
     return aux
