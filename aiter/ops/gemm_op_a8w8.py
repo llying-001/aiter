@@ -1075,6 +1075,19 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
     """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on, or None."""
     m, n, k, w_k = XQ.shape[0], WQ.shape[0], XQ.shape[-1], WQ.shape[-1]
     is_int8 = XQ.dtype == dtypes.i8
+    if m > 256 and w_k == k and XQ.dtype == dtypes.fp8:
+        from os import environ
+
+        if (
+            environ.get("AITER_QWEN38_PREFILL_PTPC_TILES", "0") != "0"
+            and get_gfx() == "gfx1250"
+        ):
+            from .flydsl import qwen38_prefill_ptpc as _q38_ptpc
+
+            if _q38_ptpc.ptpc_tiles_enabled():
+                name = _q38_ptpc.ptpc_kernel_name(m, n, k)
+                if name is not None:
+                    return {"libtype": "flydsl", "splitK": 0, "kernelName": name}
     q_dtype = dtypes.i8 if is_int8 else dtypes.fp8
     # INT8 kernel names encode the physical K specialization, so padded
     # weights must resolve against the effective launch K. Preserve the
