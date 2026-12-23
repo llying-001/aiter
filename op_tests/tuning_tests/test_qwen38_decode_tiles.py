@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Qwen3.8-Flash-Next A8W4 decode tiles (AITER_QWEN38_A8W4_DECODE_TILES).
+"""Qwen3.8-Flash-Next A8W4 decode tiles.
 
 The table's rows are for 640-wide experts; the framework may pad them to 768. Both widths
 must get the same row, and the tiles the router asks for must be the ones the call uses.
@@ -19,6 +19,7 @@ os.environ.setdefault("CU_NUM", "256")
 
 import torch
 
+from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
 
 TABLE = (
@@ -37,8 +38,12 @@ class TestQwen38DecodeTiles(unittest.TestCase):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
 
-    def row(self, tokens, inter_dim, topk=11):
-        return grouped._qwen38_smallm_row(tokens, 2560, inter_dim, 513, topk, FP8)
+    def row(self, tokens, inter_dim, topk=11, keys=None):
+        if keys is None:
+            keys = grouped._qwen38_smallm_keys(
+                ActivationType.Silu, dtypes.bf16, dtypes.fp4x2, QuantType.per_1x32
+            )
+        return grouped._qwen38_smallm_row(tokens, 2560, inter_dim, 513, topk, FP8, keys)
 
     def test_row_with_the_next_token_count(self):
         with TABLE.open(newline="") as f:
@@ -55,6 +60,28 @@ class TestQwen38DecodeTiles(unittest.TestCase):
         for other in (512, 704, 832, 896, 1024):
             self.assertIsNone(self.row(4, other))
         self.assertIsNone(self.row(4, 640, topk=8))
+
+    def test_other_dtypes_and_devices_take_no_row(self):
+        silu, bf16, fp4, mx = (
+            ActivationType.Silu,
+            dtypes.bf16,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+        )
+        for keys in (
+            grouped._qwen38_smallm_keys(ActivationType.Gelu, bf16, fp4, mx),
+            grouped._qwen38_smallm_keys(silu, dtypes.fp16, fp4, mx),
+            grouped._qwen38_smallm_keys(silu, bf16, dtypes.fp8, mx),
+            grouped._qwen38_smallm_keys(silu, bf16, fp4, QuantType.per_Token),
+        ):
+            for width in (640, 768):
+                self.assertIsNone(self.row(4, width, keys=keys))
+        # The tiles were tuned on 256 CUs; another CU count takes the generic table.
+        keys = tuple(
+            (k, "128" if k == "cu_num" else v)
+            for k, v in grouped._qwen38_smallm_keys(silu, bf16, fp4, mx)
+        )
+        self.assertIsNone(self.row(4, 640, keys=keys))
 
     def test_tiles_fit_both_widths(self):
         with TABLE.open(newline="") as f:

@@ -178,20 +178,17 @@ def _enum_name(value) -> str:
     return str(value)
 
 
-# AITER_QWEN38_A8W4_DECODE_TILES=1: Qwen3.8-Flash-Next A8W4 (FP8 activation) decode
-# tiles, M <= _QWEN38_SMALLM_MAX_M only. The file name stays out of the
-# model_configs/ tuned-file glob, so the table is read only with the switch on.
-_QWEN38_SMALLM_CSV = (
-    os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "..",
-        "..",
-        "configs",
-        "model_configs",
-        "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
-    )
-    if os.environ.get("AITER_QWEN38_A8W4_DECODE_TILES", "0") in ("1", "true", "True")
-    else ""
+# Qwen3.8-Flash-Next A8W4 (FP8 activation) decode tiles, M <= _QWEN38_SMALLM_MAX_M only,
+# taken where every key column equals the call's (the shape, the dtypes, gfx and cu_num;
+# inter_dim may also be the table's width padded to a multiple of 256: _qwen38_smallm_row).
+# The file name stays out of the model_configs/ tuned-file glob.
+_QWEN38_SMALLM_CSV = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..",
+    "..",
+    "configs",
+    "model_configs",
+    "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
 )
 
 
@@ -1273,6 +1270,9 @@ def _grouped_a8w4_tdm_moe(
             "True",
         )
         _presort = _take_qwen38_presort(topk_ids, E, _align_m)
+        if a_preshuffled:
+            # The preshuffled-A quant path does not read tp_psum_params: route here.
+            _presort = None
         if _presort is not None:
             # Router-provided masked rows (slot + expert * route_max_m) and counts:
             # the quant kernel derives the starts and writes psum; the GEMMs locate
@@ -2097,13 +2097,34 @@ def _take_qwen38_presort(topk_ids, experts, align_m):
 
 @functools.cache
 def _qwen38_smallm_rows():
+    if not os.path.exists(_QWEN38_SMALLM_CSV):
+        return ()
     with open(_QWEN38_SMALLM_CSV, newline="") as f:
         return tuple(csv.DictReader(f))
 
 
+def _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type) -> tuple:
+    """The key columns of the Qwen3.8 decode table besides the shape and q_dtype_a, as
+    (column, value) pairs for _qwen38_smallm_row: the device and the call's dtypes."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    return (
+        ("gfx", base_gfx_arch(str(get_gfx()))),
+        ("cu_num", str(get_cu_num())),
+        ("act_type", _enum_name(activation)),
+        ("dtype", _dtype_name(dtype)),
+        ("q_dtype_w", str(q_dtype_w)),
+        ("q_type", _enum_name(quant_type)),
+        ("ep_fused", "0"),
+    )
+
+
 @functools.lru_cache(maxsize=1024)
-def _qwen38_smallm_row(token_count, model_dim, inter_dim, experts, topk, q_dtype_a):
-    """The table row with the smallest token >= token_count for this shape, or None.
+def _qwen38_smallm_row(
+    token_count, model_dim, inter_dim, experts, topk, q_dtype_a, keys
+):
+    """The table row with the smallest token >= token_count for this shape whose other
+    key columns equal ``keys`` (_qwen38_smallm_keys), or None.
 
     The framework may pad the experts to a multiple of 256 (640 -> 768), which adds
     whole N and K tiles: a row serves its own width and that width padded."""
@@ -2116,6 +2137,7 @@ def _qwen38_smallm_row(token_count, model_dim, inter_dim, experts, topk, q_dtype
             or int(row["expert"]) != experts
             or int(row["topk"]) != topk
             or row["q_dtype_a"] != str(q_dtype_a)
+            or any(row.get(k, "").strip() != v for k, v in keys)
         ):
             continue
         rank = (int(row["token"]), inter_dim - width)
@@ -2160,11 +2182,7 @@ def resolve_tdm_tiles(
     """
     tile_m, n_warp, num_buffers = 64, 4, 2
     cfg_row = None
-    if (
-        _QWEN38_SMALLM_CSV
-        and not ep_fused
-        and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M
-    ):
+    if not ep_fused and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
         cfg_row = _qwen38_smallm_row(
             int(csv_token_count),
             int(model_dim),
@@ -2172,6 +2190,7 @@ def resolve_tdm_tiles(
             int(experts),
             int(topk),
             q_dtype_a,
+            _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type),
         )
     if cfg_row is None:
         cfg_row = _find_grouped_config(
@@ -2751,21 +2770,14 @@ def _get_compiled_route_psum_fused(emit_aux: bool = True):
 # are both one slot per lane.
 _FUSED_ROUTE_PSUM_MAX_NUMEL = 2048
 _FUSED_ROUTE_PSUM_MAX_EXPERTS = 512
-# AITER_MOE_FUSED_ROUTE_PSUM_WIDE=1 adds a 1024-lane build of the kernel for
-# 512 < E <= 1024 (Qwen3.8-Flash-Next: 512 routed + 1 shared expert).
-_FUSED_ROUTE_PSUM_WIDE = os.environ.get("AITER_MOE_FUSED_ROUTE_PSUM_WIDE", "0") in (
-    "1",
-    "true",
-    "True",
-)
 
 
 def _fused_route_psum_max_experts() -> int:
-    if _FUSED_ROUTE_PSUM_WIDE:
-        from aiter.ops.flydsl.kernels.moe_route_psum_wide import WIDE_ROUTE_EXPERTS
+    # A 1024-lane build of the kernel takes 512 < E <= 1024 (Qwen3.8-Flash-Next: 512
+    # routed + 1 shared expert), with the same outputs as the split launches.
+    from aiter.ops.flydsl.kernels.moe_route_psum_wide import WIDE_ROUTE_EXPERTS
 
-        return WIDE_ROUTE_EXPERTS
-    return _FUSED_ROUTE_PSUM_MAX_EXPERTS
+    return WIDE_ROUTE_EXPERTS
 
 
 @functools.cache
