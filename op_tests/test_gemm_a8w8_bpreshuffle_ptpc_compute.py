@@ -23,6 +23,7 @@ from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
     run_gemm_a8w8_bpreshuffle_gfx1250,
 )
 from aiter.ops.shuffle import shuffle_weight
+from aiter.utility.graph_alloc import ROUTES_INSIDE_CAPTURE
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires an AMD GPU"
@@ -160,7 +161,19 @@ def test_dispatch_needs_aligned_rows():
     assert config is None or not config["kernelName"].startswith(PREFIX)
 
 
-@pytest.mark.parametrize("scale_buffer_in_capture", [False, True])
+@pytest.mark.parametrize(
+    "scale_buffer_in_capture",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not ROUTES_INSIDE_CAPTURE,
+                reason="needs torch >= 2.10 to allocate in a capture",
+            ),
+        ),
+    ],
+)
 def test_cuda_graph_replay(scale_buffer_in_capture):
     """A captured GEMM follows new activations on replay, whether its unit scale
     buffer was built before the capture or inside it."""
