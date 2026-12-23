@@ -37,7 +37,6 @@ from types import SimpleNamespace
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Int32, T
@@ -96,17 +95,6 @@ class _FrontendStorage:
     # starts[w * 512 + e]: tile-aligned start of routed expert e, written and read only by
     # wave w (each wave runs the same scan, so no barrier is needed after it).
     starts: fx.Array[fx.Int32, WAVES_PER_BLOCK * N_ROUTED, 16]
-
-
-def _lds_atomic_or_i32(ptr, value):
-    llvm.AtomicRMWOp(
-        llvm.AtomicBinOp._or,
-        ptr.llvm_ptr,
-        fx.Int32(value).ir_value(),
-        llvm.AtomicOrdering.monotonic,
-        syncscope="workgroup",
-        alignment=4,
-    )
 
 
 def _wave_max_i32(x):
@@ -333,9 +321,10 @@ def build_qwen38_moe_frontend_module(
                 if slot_ok:
                     ids_lds[route_off] = my_id
                 if valid & (lane < TOPK):
-                    _lds_atomic_or_i32(
+                    fx.atomic_or(
                         masks + (my_id * mask_dwords + fx.Int32(token_eff >> 5)),
                         fx.Int32(1) << fx.Int32(token_eff & 31),
+                        syncscope="workgroup",
                     )
             gpu.barrier()
         else:
@@ -374,9 +363,10 @@ def build_qwen38_moe_frontend_module(
                 if live:
                     ids_lds[jc] = e_j
                 if live & (k_j < TOPK):
-                    _lds_atomic_or_i32(
+                    fx.atomic_or(
                         masks + (e_j * mask_dwords + fx.Int32(t_j >> 5)),
                         fx.Int32(1) << fx.Int32(t_j & 31),
+                        syncscope="workgroup",
                     )
             gpu.barrier()
 

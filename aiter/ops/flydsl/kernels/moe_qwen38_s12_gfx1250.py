@@ -32,6 +32,8 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster
 from flydsl.expr.typing import Constexpr, T
 
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+
 from .gemm_common_gfx1250 import INST_PREFETCH, prefetch_kernel_code
 from .kernels_common import ceildiv
 from .mxfp4_preshuffle_gfx1250_tdm import (
@@ -50,7 +52,7 @@ SCOPE_DEV = 2 << 3
 WAVE = 32
 MAX_CLUSTER = 16
 #: Every workgroup of a cluster must be resident at once, one per WGP at most.
-LDS_PER_WGP = 320 * 1024
+LDS_PER_WGP = get_lds_capacity_bytes("gfx1250")
 
 
 def build_s12_tasks(
