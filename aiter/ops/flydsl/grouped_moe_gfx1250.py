@@ -180,7 +180,8 @@ def _enum_name(value) -> str:
 
 # Qwen3.8-Flash-Next A8W4 (FP8 activation) decode tiles, M <= _QWEN38_SMALLM_MAX_M only,
 # taken where every key column equals the call's (the shape, the dtypes, gfx and cu_num;
-# _qwen38_smallm_row). The file name stays out of the model_configs/ tuned-file glob.
+# inter_dim may also be the table's width padded to a multiple of 256: _qwen38_smallm_row).
+# The file name stays out of the model_configs/ tuned-file glob.
 _QWEN38_SMALLM_CSV = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "..",
@@ -2054,14 +2055,17 @@ def register_qwen38_presort(aux: dict | None) -> None:
     _QWEN38_PRESORT.aux = aux
 
 
-def qwen38_presort_tiles(token_num: int, q_dtype_a) -> tuple[int, int]:
+def qwen38_presort_tiles(
+    token_num: int, q_dtype_a, inter_dim: int = 640
+) -> tuple[int, int]:
     """(row alignment, fine expert tile) the Qwen3.8-Flash-Next grouped MoE call uses at
-    ``token_num`` rows, for a caller that builds the route layout."""
+    ``token_num`` rows, for a caller that builds the route layout. ``inter_dim`` is the
+    width the experts are padded to."""
     _, tdm_kw = resolve_tdm_tiles(
         csv_token_count=token_num,
         split_m=None,
         model_dim=2560,
-        inter_dim=640,
+        inter_dim=inter_dim,
         experts=513,
         topk=11,
         activation=ActivationType.Silu,
@@ -2099,18 +2103,47 @@ def _qwen38_smallm_rows():
         return tuple(csv.DictReader(f))
 
 
+def _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type) -> tuple:
+    """The key columns of the Qwen3.8 decode table besides the shape and q_dtype_a, as
+    (column, value) pairs for _qwen38_smallm_row: the device and the call's dtypes."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    return (
+        ("gfx", base_gfx_arch(str(get_gfx()))),
+        ("cu_num", str(get_cu_num())),
+        ("act_type", _enum_name(activation)),
+        ("dtype", _dtype_name(dtype)),
+        ("q_dtype_w", str(q_dtype_w)),
+        ("q_type", _enum_name(quant_type)),
+        ("ep_fused", "0"),
+    )
+
+
 @functools.lru_cache(maxsize=1024)
-def _qwen38_smallm_row(token_count, keys):
-    """The table row with the smallest token >= token_count whose columns equal ``keys``
-    ((column, value) pairs), or None."""
+def _qwen38_smallm_row(
+    token_count, model_dim, inter_dim, experts, topk, q_dtype_a, keys
+):
+    """The table row with the smallest token >= token_count for this shape whose other
+    key columns equal ``keys`` (_qwen38_smallm_keys), or None.
+
+    The framework may pad the experts to a multiple of 256 (640 -> 768), which adds
+    whole N and K tiles: a row serves its own width and that width padded."""
     best = None
     for row in _qwen38_smallm_rows():
-        if any(row.get(k, "").strip() != v for k, v in keys):
+        width = int(row["inter_dim"])
+        if (
+            int(row["model_dim"]) != model_dim
+            or inter_dim not in (width, -(-width // 256) * 256)
+            or int(row["expert"]) != experts
+            or int(row["topk"]) != topk
+            or row["q_dtype_a"] != str(q_dtype_a)
+            or any(row.get(k, "").strip() != v for k, v in keys)
+        ):
             continue
-        token = int(row["token"])
-        if token >= token_count and (best is None or token < int(best["token"])):
-            best = row
-    return dict(best) if best is not None else None
+        rank = (int(row["token"]), inter_dim - width)
+        if rank[0] >= token_count and (best is None or rank < best[0]):
+            best = rank, row
+    return dict(best[1]) if best is not None else None
 
 
 def resolve_tdm_tiles(
@@ -2150,24 +2183,14 @@ def resolve_tdm_tiles(
     tile_m, n_warp, num_buffers = 64, 4, 2
     cfg_row = None
     if not ep_fused and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
-        from aiter.jit.utils.chip_info import get_cu_num
-
         cfg_row = _qwen38_smallm_row(
             int(csv_token_count),
-            (
-                ("gfx", base_gfx_arch(str(get_gfx()))),
-                ("cu_num", str(get_cu_num())),
-                ("model_dim", str(int(model_dim))),
-                ("inter_dim", str(int(inter_dim))),
-                ("expert", str(int(experts))),
-                ("topk", str(int(topk))),
-                ("act_type", _enum_name(activation)),
-                ("dtype", _dtype_name(dtype)),
-                ("q_dtype_a", str(q_dtype_a)),
-                ("q_dtype_w", str(q_dtype_w)),
-                ("q_type", _enum_name(quant_type)),
-                ("ep_fused", "0"),
-            ),
+            int(model_dim),
+            int(inter_dim),
+            int(experts),
+            int(topk),
+            q_dtype_a,
+            _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type),
         )
     if cfg_row is None:
         cfg_row = _find_grouped_config(
