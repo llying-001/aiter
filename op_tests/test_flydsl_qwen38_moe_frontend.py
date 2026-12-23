@@ -8,7 +8,8 @@ a stable torch sort (lowest id wins a tie) and an FP64 softmax; the row layout r
 torch; the quant kernel (flydsl_moe_fused_quant_preshuffle) on the same rows, byte for
 byte; and the grouped MoE call, whose output with the front end's presort equals the one
 without it, for 640-wide experts and their padding to 768. A presort of another geometry
-or for other rows is not taken (or only its rows are), with the same output.
+or for other rows is not taken (or only its rows are), with the same output. Inputs off
+the GPU and a row capacity the routes can exceed are rejected.
 """
 
 import subprocess
@@ -301,6 +302,19 @@ def test_other_geometry_or_rows_fall_back(monkeypatch):
     launches.take()
     got = _with_presort(out, layer, row0)
     assert launches.take() == (0, 1) and torch.equal(got, ref)
+
+
+def test_rejects_other_devices_and_too_few_rows():
+    """The kernel takes raw addresses and bounds its row stores by the row number."""
+    fe = _fe()
+    logits, x = _logits(1, 3), _hidden(1, 3)
+    geo = fe.qwen38_frontend_geometry(1, dtypes.fp8)
+    for bad in ((logits.cpu(), x), (logits, x.cpu()), (logits.cpu(), x.cpu())):
+        with pytest.raises(AssertionError, match="on one GPU"):
+            fe.qwen38_moe_frontend(*bad, 1.0, **geo)
+    # One token's 11 experts start 16 rows apart, the last one at row 160.
+    with pytest.raises(AssertionError, match="needs 176"):
+        fe.qwen38_moe_frontend(logits, x, 1.0, wmma_rep=1, align=16, contiguous_m=16)
 
 
 @pytest.mark.parametrize("m", [8, 64])

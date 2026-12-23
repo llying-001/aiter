@@ -579,6 +579,17 @@ def build_qwen38_moe_frontend_module(
     return launch_frontend
 
 
+def _contiguous_rows(token_num: int, align: int) -> int:
+    """Rows the grouped MoE call allocates at ``token_num`` tokens with every expert's
+    start aligned to ``align``: they hold any routing of the tokens."""
+    routes = token_num * SLOTS
+    rows = min(
+        routes + EXPERTS * align - SLOTS,
+        routes + min(EXPERTS, routes) * (align - 1),
+    )
+    return max(align, -(-rows // align) * align)
+
+
 def qwen38_frontend_geometry(token_num: int, q_dtype_a, inter_dim: int = 640) -> dict:
     """(wmma_rep, row alignment, contiguous_m) the Qwen3.8-Flash-Next grouped MoE call uses
     at ``token_num`` rows with experts ``inter_dim`` wide (as padded); the grouped call
@@ -610,18 +621,11 @@ def qwen38_frontend_geometry(token_num: int, q_dtype_a, inter_dim: int = 640) ->
         "gemm1",
     )
     align = max(tile_m, tile_m2)
-    routes = token_num * SLOTS
-    contiguous_m = max(
-        align,
-        agm._tdm_align_up(
-            min(
-                routes + EXPERTS * align - SLOTS,
-                routes + min(EXPERTS, routes) * (align - 1),
-            ),
-            align,
-        ),
+    return dict(
+        wmma_rep=wmma_rep,
+        align=align,
+        contiguous_m=_contiguous_rows(token_num, align),
     )
-    return dict(wmma_rep=wmma_rep, align=align, contiguous_m=contiguous_m)
 
 
 def qwen38_moe_frontend(
@@ -644,9 +648,18 @@ def qwen38_moe_frontend(
     assert hidden.dtype == torch.bfloat16 and hidden.is_contiguous()
     assert logits.dtype == torch.float32 and tuple(logits.shape) == (m, LOGIT_STRIDE)
     assert logits.is_contiguous()
+    dev = hidden.device
+    # The kernel takes raw addresses.
+    assert (
+        dev.type == "cuda" and logits.device == dev
+    ), f"front end needs both inputs on one GPU, got {dev} and {logits.device}"
     assert contiguous_m % (16 * wmma_rep) == 0
     assert align & (align - 1) == 0, f"row alignment {align} must be a power of two"
-    dev = hidden.device
+    # The payload and scale stores are bounded by the row number alone.
+    need_m = _contiguous_rows(m, align)
+    assert (
+        contiguous_m >= need_m
+    ), f"contiguous_m {contiguous_m} cannot hold {m} tokens' routes: needs {need_m}"
     numel = m * SLOTS
     # Padded like the Gluon router's ids, for consumers that read whole 1024 blocks.
     ids = torch.empty(-(-numel // 1024) * 1024, dtype=torch.int32, device=dev)
