@@ -618,13 +618,27 @@ def _use_fused_quant_preshuffle(
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
         fused_quant_preshuffle_supported,
     )
-    from aiter.ops.flydsl.moe_kernels import token_multidest_eligible
-
-    return (
-        token_num >= _compact_scale_min_tokens(wmma_rep)
-        and token_multidest_eligible(token_num, topk)
-        and fused_quant_preshuffle_supported(model_dim, wmma_rep, quant_mode)
+    from aiter.ops.flydsl.moe_kernels import (
+        compact_multidest_eligible,
+        token_multidest_eligible,
     )
+
+    # With the token-multidest quant switched off the launch falls back to the
+    # route kernel, which writes grouped rows past the end of a token-sized buffer.
+    if os.environ.get("AITER_FLYDSL_TOKEN_MULTIDEST_QUANT", "1") not in (
+        "1",
+        "true",
+        "True",
+    ):
+        return False
+    if token_multidest_eligible(token_num, topk):
+        take = token_num >= _compact_scale_min_tokens(wmma_rep)
+    else:
+        # No inline token-multidest write at this topk: the compact pass
+        # competes with the route kernel instead, on bounds of its own that
+        # AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS does not move.
+        take = compact_multidest_eligible(token_num, topk, wmma_rep, model_dim)
+    return take and fused_quant_preshuffle_supported(model_dim, wmma_rep, quant_mode)
 
 
 @functools.cache
