@@ -2055,14 +2055,17 @@ def register_qwen38_presort(aux: dict | None) -> None:
     _QWEN38_PRESORT.aux = aux
 
 
-def qwen38_presort_tiles(token_num: int, q_dtype_a) -> tuple[int, int]:
+def qwen38_presort_tiles(
+    token_num: int, q_dtype_a, inter_dim: int = 640
+) -> tuple[int, int]:
     """(row alignment, fine expert tile) the Qwen3.8-Flash-Next grouped MoE call uses at
-    ``token_num`` rows, for a caller that builds the route layout."""
+    ``token_num`` rows, for a caller that builds the route layout. ``inter_dim`` is the
+    width the experts are padded to."""
     _, tdm_kw = resolve_tdm_tiles(
         csv_token_count=token_num,
         split_m=None,
         model_dim=2560,
-        inter_dim=640,
+        inter_dim=inter_dim,
         experts=513,
         topk=11,
         activation=ActivationType.Silu,
@@ -2100,21 +2103,25 @@ def _qwen38_smallm_rows():
 
 @functools.lru_cache(maxsize=1024)
 def _qwen38_smallm_row(token_count, model_dim, inter_dim, experts, topk, q_dtype_a):
-    """The table row with the smallest token >= token_count for this shape, or None."""
+    """The table row with the smallest token >= token_count for this shape, or None.
+
+    The framework may pad the experts to a multiple of 256 (640 -> 768), which adds
+    whole N and K tiles: a row serves its own width and that width padded."""
     best = None
     for row in _qwen38_smallm_rows():
+        width = int(row["inter_dim"])
         if (
             int(row["model_dim"]) != model_dim
-            or int(row["inter_dim"]) != inter_dim
+            or inter_dim not in (width, -(-width // 256) * 256)
             or int(row["expert"]) != experts
             or int(row["topk"]) != topk
             or row["q_dtype_a"] != str(q_dtype_a)
         ):
             continue
-        token = int(row["token"])
-        if token >= token_count and (best is None or token < int(best["token"])):
-            best = row
-    return dict(best) if best is not None else None
+        rank = (int(row["token"]), inter_dim - width)
+        if rank[0] >= token_count and (best is None or rank < best[0]):
+            best = rank, row
+    return dict(best[1]) if best is not None else None
 
 
 def resolve_tdm_tiles(
