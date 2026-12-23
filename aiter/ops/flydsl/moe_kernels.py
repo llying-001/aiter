@@ -3709,6 +3709,31 @@ def token_multidest_eligible(token_num: int, topk: int) -> bool:
     )
 
 
+# Past _TOKEN_MULTIDEST_MAX_TOPK the alternative is the route kernel, which reads
+# every hidden row topk times and gives each e8m0 dword of the interleaved scale
+# its own cache line. The compact pass (one read per token, coalesced scale rows,
+# then the rebuild) costs three launches, so the route kernel stays ahead up to
+# about 1024 tokens, and at wmma_rep 1, whose interleave stride is narrower, it
+# still won a case at 2048. Only the (model_dim, topk) it was measured and tuned
+# on (Qwen3.8-Flash-Next's MoE) takes it; other MoEs past topk 8 keep the route
+# kernel.
+_COMPACT_MULTIDEST_SHAPES = frozenset({(2560, 11)})
+_COMPACT_MULTIDEST_MIN_TOKENS = 2048
+
+
+def compact_multidest_eligible(
+    token_num: int, topk: int, wmma_rep: int, model_dim: int
+) -> bool:
+    """``token_multidest_eligible`` for a call that passes ``row_to_token`` (the
+    compact scale path): past topk 8 it also takes the measured (model_dim, topk)
+    from 2048 tokens at wmma_rep >= 2."""
+    return token_multidest_eligible(token_num, topk) or (
+        (int(model_dim), int(topk)) in _COMPACT_MULTIDEST_SHAPES
+        and int(token_num) >= _COMPACT_MULTIDEST_MIN_TOKENS
+        and int(wmma_rep) > 1
+    )
+
+
 @functools.cache
 def _get_compiled_token_multidest_compact_quant(
     feat_dim: int,
@@ -4095,8 +4120,11 @@ def flydsl_moe_fused_quant_preshuffle(
             and not fuse_ep_psum
             and not tp_psum
             and num_valid_routes is None
-            and 1 < int(source_topk) <= _TOKEN_MULTIDEST_MAX_TOPK
-            and token_num >= _TOKEN_MULTIDEST_MIN_TOKENS
+            and (
+                compact_multidest_eligible(token_num, source_topk, wmma_rep, feat_dim)
+                if row_to_token is not None
+                else token_multidest_eligible(token_num, source_topk)
+            )
             and os.environ.get("AITER_FLYDSL_TOKEN_MULTIDEST_QUANT", "1")
             in ("1", "true", "True")
         )
