@@ -9,7 +9,8 @@ torch; the quant kernel (flydsl_moe_fused_quant_preshuffle) on the same rows, by
 byte; and the grouped MoE call, whose output with the front end's presort equals the one
 without it, for 640-wide experts and their padding to 768. A presort of another geometry
 or for other rows is not taken (or only its rows are), with the same output. Inputs off
-the GPU and a row capacity the routes can exceed are rejected.
+the GPU and a row capacity the routes can exceed are rejected; a second GPU gets its own
+build.
 """
 
 import subprocess
@@ -315,6 +316,25 @@ def test_rejects_other_devices_and_too_few_rows():
     # One token's 11 experts start 16 rows apart, the last one at row 160.
     with pytest.raises(AssertionError, match="needs 176"):
         fe.qwen38_moe_frontend(logits, x, 1.0, wmma_rep=1, align=16, contiguous_m=16)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("m", [8, 64])
+def test_second_gpu(m):
+    """The same geometry on cuda:0, then on cuda:1 while cuda:0 is current."""
+    fe = _fe()
+    geo = fe.qwen38_frontend_geometry(m, dtypes.fp8)
+    logits, x = _logits(m, 5), _hidden(m, 5)
+    ref = fe.qwen38_moe_frontend(logits.to(0), x.to(0), 1.0, **geo)
+    out = fe.qwen38_moe_frontend(logits.to(1), x.to(1), 1.0, **geo)
+    for name in ("topk_ids", "topk_weights", "psum", "rows_out"):
+        assert torch.equal(out[name].cpu(), ref[name].cpu()), name
+    r = ref["rows_out"].long()
+    assert torch.equal(out["payload"][0].to(0)[r], ref["payload"][0][r])
+    wr = geo["wmma_rep"]
+    assert torch.equal(
+        _scale_rows(out["scale"].to(0), r, wr), _scale_rows(ref["scale"], r, wr)
+    )
 
 
 @pytest.mark.parametrize("m", [8, 64])

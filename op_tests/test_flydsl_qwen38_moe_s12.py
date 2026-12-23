@@ -7,8 +7,8 @@ cluster launch. Its output must equal the two launches' bit for bit: on the deco
 table's tiles for 640-wide experts and their padding to 768 (where GEMM1 has more
 n-tiles than GEMM2), with GEMM1's K split over 1, 2 and 4 wave groups (4: GEMM1 has
 more waves than GEMM2, the spare ones sit GEMM2 out), when a workgroup's LDS would not
-fit (the two launches run), on many calls in a row and under CUDA-graph replay with
-new inputs.
+fit (the two launches run), on many calls in a row, on a second GPU of the process and
+under CUDA-graph replay with new inputs.
 """
 
 import contextlib
@@ -251,6 +251,19 @@ def test_lds_that_does_not_fit_takes_two_launches(monkeypatch):
     monkeypatch.setattr(s12mod, "LDS_PER_WGP", 1024)
     got = _moe(layer, x, ids, wts)
     assert s12.take() == 0 and torch.equal(got, ref)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_second_gpu(monkeypatch):
+    """The same launch spec on cuda:0, then on cuda:1."""
+    layer = _layer(640)
+    s12 = _OneLaunch(monkeypatch)
+    x, ids, wts = _inputs(4, 5)
+    ref = _moe(layer, x, ids, wts)
+    layer1 = {k: v if k == "width" else v.to(1) for k, v in layer.items()}
+    with torch.cuda.device(1):
+        got = _moe(layer1, x.to(1), ids.to(1), wts.to(1))
+    assert s12.take() == 2 and torch.equal(got.cpu(), ref.cpu())
 
 
 @pytest.mark.parametrize("m", [1, 8])

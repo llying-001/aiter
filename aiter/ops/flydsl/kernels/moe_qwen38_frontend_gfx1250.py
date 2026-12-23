@@ -58,6 +58,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
+from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
 N_ROUTED = 512
 TOPK = 10
@@ -681,26 +682,28 @@ def qwen38_moe_frontend(
         dtype=torch.int32,
         device=dev,
     )
-    _run_compiled(
-        build_qwen38_moe_frontend_module(
-            feat_dim, wmma_rep, quant_mode, redundant, route_iters, mask_dwords
-        ),
-        ptr_arg(logits),
-        ptr_arg(hidden),
-        ptr_arg(ids),
-        ptr_arg(wts),
-        ptr_arg(payload),
-        ptr_arg(scale),
-        ptr_arg(psum),
-        ptr_arg(rows_out),
-        ptr_arg(ids_scr),
-        m,
-        align,
-        float(shared_scale),
-        bpc,
-        clusters * bpc,
-        current_stream_arg(),
+    exe = build_qwen38_moe_frontend_module(
+        feat_dim, wmma_rep, quant_mode, redundant, route_iters, mask_dwords
     )
+    with torch.cuda.device(dev):
+        _run_compiled(
+            _launcher_on(exe, dev.index),
+            ptr_arg(logits),
+            ptr_arg(hidden),
+            ptr_arg(ids),
+            ptr_arg(wts),
+            ptr_arg(payload),
+            ptr_arg(scale),
+            ptr_arg(psum),
+            ptr_arg(rows_out),
+            ptr_arg(ids_scr),
+            m,
+            align,
+            float(shared_scale),
+            bpc,
+            clusters * bpc,
+            current_stream_arg(),
+        )
     return dict(
         kind="fe",
         topk_ids=ids[:numel].view(m, SLOTS),

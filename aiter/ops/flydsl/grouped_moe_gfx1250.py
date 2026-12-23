@@ -2311,6 +2311,7 @@ def _qwen38_s12(
         current_stream_arg,
         ptr_arg,
     )
+    from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
     N1 = 2 * inter_dim
     k_waves1 = int(k_waves1)
@@ -2413,24 +2414,25 @@ def _qwen38_s12(
         device=device,
     )
     grouped_out = torch.empty((1, contiguous_m, model_dim), dtype=dtype, device=device)
-    _run_compiled(
-        launch_moe_qwen38_s12,
-        ptr_arg(grouped_out, fx.Float16 if out_is_f16 else fx.BFloat16),
-        ptr_arg(a2_payload),
-        ptr_arg(a2_scale, fx.Int32),
-        ptr_arg(a1_payload),
-        ptr_arg(w1_u8),
-        ptr_arg(a1_scale, fx.Int32),
-        ptr_arg(w1s_i32, fx.Int32),
-        ptr_arg(w2_u8),
-        ptr_arg(w2s_i32, fx.Int32),
-        ptr_arg(psum),
-        int(contiguous_m),
-        float(swiglu_limit),
-        current_stream_arg(),
-        *spec,
-        specialization_key=spec,
-    )
+    with torch.cuda.device(device):
+        _run_compiled(
+            _launcher_on(launch_moe_qwen38_s12, device.index),
+            ptr_arg(grouped_out, fx.Float16 if out_is_f16 else fx.BFloat16),
+            ptr_arg(a2_payload),
+            ptr_arg(a2_scale, fx.Int32),
+            ptr_arg(a1_payload),
+            ptr_arg(w1_u8),
+            ptr_arg(a1_scale, fx.Int32),
+            ptr_arg(w1s_i32, fx.Int32),
+            ptr_arg(w2_u8),
+            ptr_arg(w2s_i32, fx.Int32),
+            ptr_arg(psum),
+            int(contiguous_m),
+            float(swiglu_limit),
+            current_stream_arg(),
+            *spec,
+            specialization_key=spec,
+        )
     return a2_payload, a2_scale, grouped_out
 
 
