@@ -54,7 +54,7 @@ class TestQwen38DecodeTiles(unittest.TestCase):
         self.assertIsNone(self.row(tokens[-1] + 1, 640))
 
     def test_padded_experts_use_the_same_row(self):
-        for m in (1, 4, 24, 96, 200):
+        for m in (1, 4, 24, 96, 200, 300, 512, 768):
             self.assertEqual(self.row(m, 768), self.row(m, 640))
         # 704 and 832 are no padded 640: its tiles do not divide them
         for other in (512, 704, 832, 896, 1024):
@@ -98,6 +98,15 @@ class TestQwen38DecodeTiles(unittest.TestCase):
             tiles = grouped.qwen38_presort_tiles(m, FP8, 768)
             self.assertEqual(tiles, grouped.qwen38_presort_tiles(m, FP8))
             self.assertEqual(tiles, (16, 16))
+        for m in (257, 400, 512, 768):
+            tiles = grouped.qwen38_presort_tiles(m, FP8, 768)
+            self.assertEqual(tiles, grouped.qwen38_presort_tiles(m, FP8))
+            self.assertEqual(tiles, (32, 32))
+
+    def test_table_covers_the_decode_row_counts(self):
+        with TABLE.open(newline="") as f:
+            tokens = max(int(r["token"]) for r in csv.DictReader(f))
+        self.assertEqual(tokens, grouped._QWEN38_SMALLM_MAX_M)
 
 
 if __name__ == "__main__":

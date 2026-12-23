@@ -384,3 +384,23 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
     )
+
+
+@pytest.mark.parametrize("M", [257, 400, 512, 1000, 1025, 2048, 4096, 8191, 16384])
+def test_gemm_a16w16_gfx1250_qwen38_router(M):
+    """Qwen3.8-Flash-Next's router (N=512, K=2560) has tiles of its own; every logit is
+    the same accumulation over K whatever the tile, so the bits are the default tile's.
+    """
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+    config, tuned = get_gemm_config("GEMM-A16W16", M, 512, 2560, backend="gluon")
+    default, _ = get_gemm_config("GEMM-A16W16", M, 512, 2561, backend="gluon")
+    assert config != default and (tuned or M > 8192)
+    torch.manual_seed(0)
+    x = torch.randn((M, 2560), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((512, 2560), dtype=torch.bfloat16, device="cuda") / 2560**0.5
+    out = gemm_a16w16(x, w, backend="gluon")
+    assert torch.equal(out, gemm_a16w16(x, w, config=default, backend="gluon"))
+    torch.testing.assert_close(out, F.linear(x, w), atol=1e-1, rtol=1e-2)

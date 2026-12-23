@@ -1027,6 +1027,8 @@ FlyDSL kernels those rows reach launch through these caches:
 | `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
 
+`moe_plan_quant` (`kernels/moe_plan_quant_gfx1250.py`) has a cache as well, though no row
+of those tables reaches it: the first launch of each of its few builds stores the entry.
 The other helper builders stay on the JIT path: no replay reaches them. They
 run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
 `contiguous_psum_remap_ep`), under debug switches (the unrouted

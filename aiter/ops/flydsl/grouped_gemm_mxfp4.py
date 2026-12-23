@@ -166,6 +166,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     defer_output_store_wait=0,
     ds_first_n=-1,  # -1: kernel's per-shape IGLP default
     mma_prio=0,
+    persistent_lookahead=0,
     # moe-specific performance
     m_expert_tile_map=None,
     expert_tile_m=0,
@@ -175,6 +176,10 @@ def flydsl_grouped_gemm_a8w4_masked(
 
     A positive persistent_workers bounds the grid independently of the routing
     buffer capacity. Workers traverse the live device-side tile range.
+    With persistent_lookahead a worker looks its next tile up while it computes the
+    current one; 2 also leaves the output store of a tile in flight under the first
+    loads of the next, which takes more LDS where both do not fit side by side. 3
+    chains the tiles: the loads of a tile start while the one before it finishes.
     Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
     innermost 32 FP4 values packed into 16 bytes.
     """
@@ -265,6 +270,43 @@ def flydsl_grouped_gemm_a8w4_masked(
         )
     ):
         raise ValueError("persistent and pipeline policies must be 0 or 1")
+    persistent_lookahead = int(persistent_lookahead) if persistent_workers else 0
+    if persistent_lookahead not in (0, 1, 2, 3):
+        raise ValueError("persistent_lookahead must be 0, 1, 2 or 3")
+    if persistent_lookahead and (
+        not packed_expert_map
+        or m_expert_tile_map is None
+        or cluster_m > 1
+        or cluster_n > 1
+        or persistent_contiguous_chunks
+        or stage2_scatter is not None
+    ):
+        raise ValueError(
+            "persistent_lookahead needs the packed expert map and a plain worker loop"
+        )
+    next_stage_on = _select_bool_env(
+        "AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch
+    )
+    as_in_prologue_on = _select_bool_env(
+        "AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue
+    )
+    if persistent_lookahead == 3 and (
+        a_is_fp4
+        or a_preshuffled
+        or row_major_ascale
+        or as_in_prologue_on
+        or next_stage_on
+        or lds_soa_load_interleave
+        or int(expert_tile_m or tile_m) != int(tile_m)
+        or K % tile_k
+        or K // tile_k <= num_buffers
+    ):
+        raise ValueError(
+            "persistent_lookahead=3 chains a8w4 tiles as tall as the expert map's, "
+            "with more K tiles than buffers and neither a next-stage prefetch nor "
+            f"scales in the prologue; got tile_m={tile_m} of {expert_tile_m}, "
+            f"K={K}, tile_k={tile_k}, num_buffers={num_buffers}"
+        )
     if persistent_workers:
         if cluster_m != 1:
             raise ValueError("persistent workers require cluster_m=1")
@@ -328,9 +370,9 @@ def flydsl_grouped_gemm_a8w4_masked(
     tdm_spec = (
         int(cluster_n),
         int(cluster_m),
-        int(_select_bool_env("AITER_TDM_NEXT_STAGE_PREFETCH", next_stage_prefetch)),
+        next_stage_on,
         int(waves_per_tensor_tdm),
-        int(_select_bool_env("AITER_GROUPED_GEMM_AS_PROLOGUE", tdm_as_in_prologue)),
+        as_in_prologue_on,
         int(_select_tdm_b_th(tdm_b_th)),
     )
     ep_spec = (
@@ -366,6 +408,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         defer_output_store_wait,
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
+        persistent_lookahead,
     )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
@@ -393,6 +436,7 @@ def flydsl_grouped_gemm_a8w4_masked(
         expert_tile_map_ptr,
         *moe_spec,
         specialization_key=(
+            int(N),
             gemm_spec,
             route_spec,
             quant_spec,

@@ -3781,6 +3781,126 @@ def _get_compiled_token_multidest_quant(
     )
 
 
+# One launch for the expert layout and the A quant (kernels/moe_plan_quant_gfx1250.py):
+# every workgroup reads all the ids, so it is for decode-sized batches, on the MoE shape
+# (model_dim, experts, topk) it was measured on (Qwen3.8-Flash-Next's). Up to 186 tokens
+# its routes fit the fused route + psum launch, or a front end of their own.
+_PLAN_QUANT_SHAPES = frozenset({(2560, 513, 11)})
+_PLAN_QUANT_MIN_TOKENS = 187
+PLAN_QUANT_MAX_TOKENS = 1024
+
+
+def plan_quant_eligible(
+    hidden: torch.Tensor, topk_ids: torch.Tensor, experts: int
+) -> bool:
+    """Whether ``flydsl_moe_plan_quant`` takes this call's rows and routing."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    token_num, topk = topk_ids.shape
+    return (
+        _PLAN_QUANT_MIN_TOKENS <= int(token_num) <= PLAN_QUANT_MAX_TOKENS
+        and (int(hidden.shape[-1]), int(experts), int(topk)) in _PLAN_QUANT_SHAPES
+        and hidden.dtype == torch.bfloat16
+        and hidden.is_contiguous()
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and get_gfx_runtime() == "gfx1250"
+    )
+
+
+@functools.cache
+def _get_compiled_plan_quant(*build):
+    from aiter.ops.flydsl.kernels.moe_plan_quant_gfx1250 import (
+        build_moe_plan_quant_module,
+    )
+
+    # The handle of the AOT cache entry: a hit never builds the kernel.
+    return build_moe_plan_quant_module.lazy(*build)
+
+
+def flydsl_moe_plan_quant(
+    hidden: torch.Tensor,  # (M, feat_dim) bf16
+    topk_ids: torch.Tensor,  # (M, topk) int32
+    *,
+    experts: int,
+    contiguous_m: int,
+    tile_m: int,
+    wmma_rep: int,
+    quant_mode: str = "fp8",
+    expert_tile_m: int | None = None,
+    groups_per_wave: int | None = None,
+):
+    """Contiguous expert layout and MX quant of the routed rows, in one launch.
+
+    Returns (payload, scale, psum, rows, expert map): what
+    ``flydsl_moe_fused_quant_preshuffle`` writes for the layout of
+    ``contiguous_psum_remap`` (expert starts aligned to ``tile_m``, its packed expert map
+    of ``expert_tile_m`` rows a tile, None without one), except that an expert's rows are
+    in token order. An id outside [0, experts), e.g. -1 in a pad row, takes no row; the
+    routes of an id repeated within a token share its first row.
+    """
+    from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import _quant_layout
+    from aiter.ops.flydsl.kernels.moe_plan_quant_gfx1250 import plan_quant_shape
+
+    token_num, topk = topk_ids.shape
+    hidden = hidden.reshape(token_num, -1)
+    feat_dim, device = hidden.shape[1], hidden.device
+    if tile_m & (tile_m - 1):
+        raise ValueError(f"tile_m must be a power of two, got {tile_m}")
+    if contiguous_m % (16 * wmma_rep):
+        raise ValueError(f"contiguous_m={contiguous_m} does not hold whole scale tiles")
+    layout = _quant_layout(feat_dim, quant_mode, wmma_rep)
+    route_tokens, groups_per_wave, blocks = plan_quant_shape(
+        token_num, layout.block_iters, groups_per_wave
+    )
+    payload = torch.empty(
+        (1, contiguous_m, layout.payload_bytes_per_row),
+        dtype=torch.uint8,
+        device=device,
+    )
+    scale = torch.empty(
+        (1, contiguous_m // wmma_rep, feat_dim // 32 * wmma_rep),
+        dtype=torch.uint8,
+        device=device,
+    )
+    psum = torch.empty(experts, dtype=torch.int32, device=device)
+    rows = torch.empty((token_num, topk), dtype=torch.int32, device=device)
+    expert_map = None
+    if expert_tile_m is not None:
+        if tile_m % expert_tile_m:
+            raise ValueError(
+                f"tile_m={tile_m} holds no whole {expert_tile_m}-row tiles"
+            )
+        expert_map = torch.empty(
+            contiguous_m // expert_tile_m, dtype=torch.int64, device=device
+        )
+    _dispatch_compiled(
+        _get_compiled_plan_quant(
+            feat_dim,
+            wmma_rep,
+            quant_mode,
+            int(experts),
+            int(topk),
+            route_tokens,
+            groups_per_wave,
+            expert_map is not None,
+        ),
+        ptr_arg(topk_ids),
+        ptr_arg(hidden),
+        ptr_arg(payload),
+        ptr_arg(scale),
+        ptr_arg(psum),
+        ptr_arg(rows),
+        ptr_arg(rows if expert_map is None else expert_map),
+        token_num,
+        int(tile_m),
+        int(expert_tile_m or tile_m),
+        blocks,
+        current_stream_arg(),
+    )
+    return payload, scale, psum, rows, expert_map
+
+
 @functools.cache
 def _get_compiled_apre_quant(
     feat_dim: int,

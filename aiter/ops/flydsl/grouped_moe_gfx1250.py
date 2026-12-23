@@ -190,6 +190,13 @@ _QWEN38_SMALLM_CSV = os.path.join(
     "model_configs",
     "qwen38_flash_next_gfx1250_a8w4_smallm_grouped.csv",
 )
+# The same model's prefill tiles, from _QWEN38_PREFILL_MIN_M tokens on. Read directly like
+# the decode table: AITER_CONFIG_GROUPED_FMOE replaces the merged tables, and a framework
+# may set it for another model's rows.
+_QWEN38_PREFILL_CSV = os.path.join(
+    os.path.dirname(_QWEN38_SMALLM_CSV),
+    "qwen38_flash_next_gfx1250_a8w4_prefill_grouped.csv",
+)
 
 
 def grouped_config_path() -> str:
@@ -901,6 +908,8 @@ def _grouped_a8w4_tdm_moe(
     a_preshuffle=0,
     persistent_workers=0,
     persistent_workers2=0,
+    persistent_lookahead=0,
+    persistent_lookahead2=0,
     k_waves1=1,
     k_waves2=1,
     tiles_configured=False,
@@ -930,7 +939,9 @@ def _grouped_a8w4_tdm_moe(
     from aiter.ops.flydsl.moe_kernels import (
         flydsl_moe_fused_ep_route_quant_compact,
         flydsl_moe_fused_quant_preshuffle,
+        flydsl_moe_plan_quant,
         flydsl_moe_topids_to_rows,
+        plan_quant_eligible,
     )
 
     device = hidden_states.device
@@ -1047,6 +1058,13 @@ def _grouped_a8w4_tdm_moe(
             f"divide their max ({_align_m}); otherwise a GEMM tile straddles "
             "two experts and silently computes against the wrong weights"
         )
+    # A chained tile must hold a row: where the other GEMM's tiles are taller, the end
+    # of an expert's padding is a tile without one.
+    if 3 in (persistent_lookahead, persistent_lookahead2) and tile_m != tile_m2:
+        raise ValueError(
+            "[grouped-moe] persistent_lookahead=3 needs tiles as tall as the row "
+            f"alignment ({_align_m}), got tile_m={tile_m} and tile_m2={tile_m2}"
+        )
     # Empty experts take no rows, so at most min(E, routes) experts pad their
     # tail: a decode batch launches a few M tiles instead of one per expert.
     _routes = token_num * topk
@@ -1102,6 +1120,23 @@ def _grouped_a8w4_tdm_moe(
         and token_num * topk <= _FUSED_ROUTE_PSUM_MAX_NUMEL
         and int(E) <= _fused_route_psum_max_experts()
     )
+    # Past that limit, up to PLAN_QUANT_MAX_TOKENS: one launch lays out the routes and
+    # quantizes A, in place of the route, psum-remap and quant launches.
+    _plan_quant = (
+        not herd_topk
+        and not _compact
+        and not _is_ep
+        and not enable_ep_scatter
+        and not a_preshuffled
+        and not _fused_tp_route
+        and data_format == "a8w4"
+        and a1_scale is None
+        and plan_quant_eligible(hidden_states, topk_ids, E)
+    )
+    if _plan_quant:
+        # It writes the packed expert map along the way, which spares each GEMM
+        # workgroup a dependent read.
+        _packed_expert_map = True
     # MegaMoE A-preshuffle EP path: the LDS route kernel -1-fills row_to_token
     # (no fill launch), routes on MegaMoE's aligned per-rank expert slice (no
     # g2l-LUT launch), and the apre scatter zeroes the route counter after the
@@ -1224,7 +1259,7 @@ def _grouped_a8w4_tdm_moe(
                 contiguous_expert_mask=_direct_ep_mask,
                 row_to_token=_apre_row_to_token if _apre_route_fold else None,
             )
-    elif not _fused_tp_route:
+    elif not _fused_tp_route and not _plan_quant:
         _fuse_ep_route_quant = False
         if herd_topk:
             from aiter.ops.flydsl.herd_topk import herd_route_psum
@@ -1276,6 +1311,9 @@ def _grouped_a8w4_tdm_moe(
         psum = None
     elif herd_psum is not None:
         psum = herd_psum
+    elif _plan_quant:
+        # The A quant launch below writes the psum and the rows.
+        psum = topids_to_rows = _masked_m = None
     elif _fused_tp_route:
         # masked_m/starts are not read on this path; AITER_TDM_FUSED_ROUTE_EMIT_AUX=1
         # writes them anyway for debugging.
@@ -1492,6 +1530,7 @@ def _grouped_a8w4_tdm_moe(
     # dummy topk_ids, so its token count cannot size a per-token scale buffer.
     _compact_ascale = (
         not _compact
+        and not _plan_quant
         and _tp_psum_params is None
         and not _prequantized
         and not a_preshuffled
@@ -1569,6 +1608,19 @@ def _grouped_a8w4_tdm_moe(
         and not _compact_ascale
     ):
         a1_payload, a1_scale = _fe_presort["payload"], _fe_presort["scale"]
+    elif _plan_quant:
+        a1_payload, a1_scale, psum, topids_to_rows, _m_expert_tile_map = (
+            flydsl_moe_plan_quant(
+                hidden_states,
+                topk_ids,
+                experts=E,
+                contiguous_m=contiguous_m,
+                tile_m=_align_m,
+                wmma_rep=wmma_rep,
+                quant_mode=_quant_mode,
+                expert_tile_m=min(tile_m, tile_m2),
+            )
+        )
     else:
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
             hidden_states.reshape(1, token_num, _src_width),
@@ -1736,6 +1788,7 @@ def _grouped_a8w4_tdm_moe(
             quant_scale=a2_scale,
             quant_wmma_rep=wmma_rep2,
             persistent_workers=persistent_workers,
+            persistent_lookahead=persistent_lookahead,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1786,6 +1839,7 @@ def _grouped_a8w4_tdm_moe(
             ds_first_n=ds_first_n,
             mma_prio=mma_prio,
             persistent_workers=persistent_workers,
+            persistent_lookahead=persistent_lookahead,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1845,6 +1899,7 @@ def _grouped_a8w4_tdm_moe(
             bias=_b2,
             num_buffers=num_buffers2,
             persistent_workers=persistent_workers2,
+            persistent_lookahead=persistent_lookahead2,
             persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
             reuse_resident_b=int(_stage2_reuse_resident_b),
             defer_output_store_wait=defer_output_store_wait2,
@@ -1941,6 +1996,7 @@ def _grouped_a8w4_tdm_moe(
                         quant_scale=a2_scale,
                         quant_wmma_rep=wmma_rep2,
                         persistent_workers=persistent_workers,
+                        persistent_lookahead=persistent_lookahead,
                         m_expert_tile_map=_m_expert_tile_map,
                         expert_tile_m=min(tile_m, tile_m2),
                         packed_expert_map=int(_packed_expert_map),
@@ -1989,6 +2045,7 @@ def _grouped_a8w4_tdm_moe(
                         ds_first_n=ds_first_n,
                         mma_prio=mma_prio,
                         persistent_workers=persistent_workers,
+                        persistent_lookahead=persistent_lookahead,
                         m_expert_tile_map=_m_expert_tile_map,
                         expert_tile_m=min(tile_m, tile_m2),
                         packed_expert_map=int(_packed_expert_map),
@@ -2034,6 +2091,7 @@ def _grouped_a8w4_tdm_moe(
                     bias=_b2,
                     num_buffers=num_buffers2,
                     persistent_workers=persistent_workers2,
+                    persistent_lookahead=persistent_lookahead2,
                     persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
                     reuse_resident_b=int(_stage2_reuse_resident_b),
                     defer_output_store_wait=defer_output_store_wait2,
@@ -2152,7 +2210,10 @@ def resolve_strict_q_dtype_a(
     return dtypes.fp8
 
 
-_QWEN38_SMALLM_MAX_M = 256
+_QWEN38_SMALLM_MAX_M = 768
+
+# First token count of the prefill table's rows.
+_QWEN38_PREFILL_MIN_M = 1025
 
 # SGLang's fused Qwen3.8 router (SGLANG_ROCM_MOE_ROUTER_SLOT_CLAIM) claims the
 # route slots itself and hands the masked rows (slot + expert * route_max_m) and the
@@ -2440,6 +2501,49 @@ def _qwen38_smallm_rows():
         return tuple(csv.DictReader(f))
 
 
+@functools.cache
+def _qwen38_prefill_rows():
+    if not os.path.exists(_QWEN38_PREFILL_CSV):
+        return ()
+    with open(_QWEN38_PREFILL_CSV, newline="") as f:
+        return tuple(csv.DictReader(f))
+
+
+def _qwen38_prefill_overridden() -> bool:
+    """Whether the environment sets a tile, wave grid, cluster or prologue of its own.
+    The knobs of a prefill row only fit together, so such a call takes none of them."""
+
+    def env(name):
+        return os.environ.get(name, "").strip()
+
+    return (
+        any(
+            env(f"AITER_TDM_{knob}{stage}")
+            for knob in (
+                "TILE_M",
+                "TILE_N",
+                "TILE_K",
+                "NUM_BUFFERS",
+                "M_WARP",
+                "N_WARP",
+            )
+            for stage in ("", "2")
+        )
+        or any(
+            env(name) not in ("", "0")
+            for name in (
+                "AITER_GROUPED_GEMM_AS_PROLOGUE",
+                "AITER_TDM_NEXT_STAGE_PREFETCH",
+                "AITER_FLYDSL_PLANAR_LDS",
+            )
+        )
+        or any(
+            env(f"AITER_FLYDSL_MXFP4_CLUSTER_{axis}") not in ("", "-1", "0", "1")
+            for axis in "MN"
+        )
+    )
+
+
 def _qwen38_smallm_keys(activation, dtype, q_dtype_w, quant_type) -> tuple:
     """The key columns of the Qwen3.8 decode table besides the shape and q_dtype_a, as
     (column, value) pairs for _qwen38_smallm_row: the device and the call's dtypes."""
@@ -2465,8 +2569,43 @@ def _qwen38_smallm_row(
 
     The framework may pad the experts to a multiple of 256 (640 -> 768), which adds
     whole N and K tiles: a row serves its own width and that width padded."""
+    return _qwen38_match(
+        _qwen38_smallm_rows(),
+        token_count,
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        q_dtype_a,
+        keys,
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _qwen38_prefill_row(
+    token_count, model_dim, inter_dim, experts, topk, q_dtype_a, keys
+):
+    """The same for the prefill table, whose largest row also serves more tokens."""
+    rows = _qwen38_prefill_rows()
+    largest = max((int(row["token"]) for row in rows), default=0)
+    return _qwen38_match(
+        rows,
+        min(token_count, largest),
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        q_dtype_a,
+        keys,
+    )
+
+
+def _qwen38_match(
+    rows, token_count, model_dim, inter_dim, experts, topk, q_dtype_a, keys
+):
+    """The lookup of _qwen38_smallm_row in ``rows``."""
     best = None
-    for row in _qwen38_smallm_rows():
+    for row in rows:
         width = int(row["inter_dim"])
         if (
             int(row["model_dim"]) != model_dim
@@ -2518,9 +2657,17 @@ def resolve_tdm_tiles(
     current one) leaves it at the default ``True``.
     """
     tile_m, n_warp, num_buffers = 64, 4, 2
-    cfg_row = None
-    if not ep_fused and 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
-        cfg_row = _qwen38_smallm_row(
+    cfg_row = qwen38_row = None
+    if not ep_fused:
+        if 0 < int(csv_token_count) <= _QWEN38_SMALLM_MAX_M:
+            qwen38_row = _qwen38_smallm_row
+        elif (
+            int(csv_token_count) >= _QWEN38_PREFILL_MIN_M
+            and not _qwen38_prefill_overridden()
+        ):
+            qwen38_row = _qwen38_prefill_row
+    if qwen38_row is not None:
+        cfg_row = qwen38_row(
             int(csv_token_count),
             int(model_dim),
             int(inter_dim),
@@ -2593,6 +2740,10 @@ def resolve_tdm_tiles(
         tdm_kw["packed_expert_map"] = _as_int(cfg_row.get("packed_expert_map"), 0)
         tdm_kw["reuse_resident_b2"] = _as_int(cfg_row.get("reuse_resident_b2"), 0)
         tdm_kw["rolled_drain"] = _as_int(cfg_row.get("rolled_drain"), 0)
+        tdm_kw["persistent_lookahead"] = _as_int(cfg_row.get("persistent_lookahead"), 0)
+        tdm_kw["persistent_lookahead2"] = _as_int(
+            cfg_row.get("persistent_lookahead2"), 0
+        )
         # split_k1/split_k2 split each GEMM's K across that many wave groups
         # inside one workgroup (k_waves); the grid stays the same. Blank or 0
         # (the model_configs/ merge fills a column an older table lacks with
@@ -3041,6 +3192,7 @@ def _get_compiled_gather_reduce(
     vec_dwords: int = 2,
     w_dtype: str = "f32",
     addend_scale: float | None = None,
+    block_threads: int = 256,
 ):
     """Compile and cache the one-pass MoE gather-reduce kernel."""
     from aiter.ops.flydsl.kernels.moe_gather_reduce import (
@@ -3049,7 +3201,14 @@ def _get_compiled_gather_reduce(
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
     return build_moe_gather_reduce_module.lazy(
-        model_dim, topk, out_dtype, split_k, vec_dwords, w_dtype, addend_scale
+        model_dim,
+        topk,
+        out_dtype,
+        split_k,
+        vec_dwords,
+        w_dtype,
+        addend_scale,
+        block_threads,
     )
 
 
@@ -3058,6 +3217,16 @@ def _choose_gather_reduce_vec(token_num: int, model_dim: int) -> int:
     out_dwords = int(model_dim) // 2
     n_iters_v4 = (out_dwords + 256 * 4 - 1) // (256 * 4)
     return 4 if int(token_num) * n_iters_v4 >= 256 else 2
+
+
+def _choose_gather_reduce_block(token_num: int, model_dim: int, vec: int) -> int:
+    """Lanes of a gather-reduce workgroup, 256 or a whole row: once there are tokens
+    enough to keep every CU busy with one workgroup a token, and where the second of
+    two workgroups would idle half its lanes or more. Wider rows gain nothing."""
+    row_lanes, rest = divmod(int(model_dim) // 2, vec)
+    if token_num <= 1024 or rest or row_lanes % 32 or not 256 < row_lanes <= 384:
+        return 256
+    return row_lanes
 
 
 @functools.cache
@@ -3424,6 +3593,7 @@ def flydsl_moe_gather_reduce(
             and addend.is_contiguous()
         ), f"addend must be a contiguous ({token_num}, {model_dim}) {grouped_out.dtype}"
     gather_vec = _choose_gather_reduce_vec(token_num, model_dim)
+    block_threads = _choose_gather_reduce_block(token_num, model_dim, gather_vec)
     launch = _get_compiled_gather_reduce(
         model_dim,
         topk,
@@ -3432,6 +3602,7 @@ def flydsl_moe_gather_reduce(
         gather_vec,
         w_dtype,
         None if addend is None else float(addend_scale),
+        block_threads,
     )
     slice_stride_dw = E * max_m * (model_dim // 2)
     # Skip dead-tail output tokens whose route map is unwritten. Default (no
