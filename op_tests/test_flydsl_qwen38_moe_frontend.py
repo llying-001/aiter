@@ -293,6 +293,15 @@ def test_other_geometry_or_rows_fall_back(monkeypatch):
     got = _with_presort(out, layer, x)
     assert launches.take() == (0, 1) and torch.equal(got, ref)
 
+    # The call's rows are a view at the front end's address that repeats row 0:
+    # requantized from the view.
+    out = fe.qwen38_moe_frontend(logits, x, 1.0, **geo)
+    row0 = x[:1].expand_as(x)
+    ref = _moe(layer, row0.contiguous(), out["topk_ids"], out["topk_weights"])
+    launches.take()
+    got = _with_presort(out, layer, row0)
+    assert launches.take() == (0, 1) and torch.equal(got, ref)
+
 
 @pytest.mark.parametrize("m", [8, 64])
 def test_cuda_graph_replay(m):

@@ -1562,6 +1562,8 @@ def _grouped_a8w4_tdm_moe(
         and _fe_presort["quant_mode"] == _quant_mode
         and int(_fe_presort["wmma_rep"]) == int(wmma_rep)
         and hidden_states.dtype == torch.bfloat16
+        # The front end took contiguous rows: a view at their address may hold others.
+        and hidden_states.is_contiguous()
         and hidden_states.data_ptr() == int(_fe_presort["hidden_ptr"])
         and _src_width == model_dim
         and not _prequantized
