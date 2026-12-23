@@ -10,9 +10,14 @@ import re
 import torch
 from torch import Tensor
 
+from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .mxfp8_bpreshuffle_gemm_gfx1250 import BLOCK_K as SCALE_BLOCK_SIZE
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
+    _gemm_a8w8_compute_bound_launcher,
+    compute_kernel_k_pair,
+    compute_kernel_k_tiles_class,
     gemm_a8w8_launcher,
+    resolve_cluster_m,
     splitk_reduce_launcher,
 )
 
@@ -287,6 +292,183 @@ def parse_wmma_kernel_name(name: str):
     return {k: int(v) for k, v in m.groupdict().items()} if m else None
 
 
+# flydsl_bpreshuffle_compute_wmma_t{tm}x{tn}x{tk}_mw{mw}_nw{nw}_nb{nb}_sk1_cm{cm}_cn{cn}:
+# the compute-bound mxfp8_128 kernel in its ptpc mode (split_k 1 only).
+_COMPUTE_KERNEL_NAME_RE = re.compile(
+    r"^flydsl_bpreshuffle_compute_wmma_"
+    r"t(?P<tile_m>\d+)x(?P<tile_n>\d+)x(?P<tile_k>\d+)_"
+    r"mw(?P<m_warp>\d+)_nw(?P<n_warp>\d+)_"
+    r"nb(?P<num_buffers>\d+)_sk1_"
+    r"cm(?P<cluster_m>\d+)_cn(?P<cluster_n>\d+)$"
+)
+# (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) the compute-bound kernel builds.
+_COMPUTE_PROFILES = (
+    (256, 256, 128, 2, 2, 4),
+    (256, 256, 128, 2, 2, 2),
+    (128, 128, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 3),
+)
+
+
+def parse_compute_wmma_kernel_name(name: str):
+    """Parse a flydsl_bpreshuffle_compute_wmma_ kernelName, or None."""
+    m = _COMPUTE_KERNEL_NAME_RE.fullmatch(name)
+    return {k: int(v) for k, v in m.groupdict().items()} if m else None
+
+
+@capture_scoped_cache
+def _unit_e8m0_keyed(device: torch.device, stream_id: int, size: int) -> Tensor:
+    with persistent_alloc(device):
+        return torch.full((size,), 127, dtype=torch.uint8, device=device)
+
+
+def _unit_e8m0(device: torch.device, numel: int) -> Tensor:
+    """At least ``numel`` e8m0 bytes of 127 (2^0): any prefix is an all-ones block
+    scale. Rounded up so that one buffer serves every M <= 16384 at K <= 8192."""
+    size = max(1 << 20, 1 << max(numel - 1, 1).bit_length())
+    stream = torch.cuda.current_stream(device)
+    return _unit_e8m0_keyed(device, stream.cuda_stream, size)
+
+
+def run_compute_ptpc_gemm_a8_gfx1250(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    *,
+    num_buffers: int,
+    m_warp: int = 2,
+    n_warp: int = 2,
+    cluster_m: int = 1,
+    cluster_n: int = 1,
+) -> Tensor:
+    """``run_preshuffle_gemm_a8_gfx1250`` on the compute-bound 256x256 / 128x256
+    kernel (split_k 1); writes into ``Out``.
+
+    The kernel's block-128 K loop runs on unit e8m0 scales, so every scaled WMMA
+    multiplies by exactly 1, and its epilogue applies ``w_scale`` then ``x_scale``
+    as the ptpc kernel does: per K block of 128 the accumulation order is the same,
+    so the output is bitwise that of a split_k 1 ptpc kernel. ``cluster_m`` is
+    fitted to M (``resolve_cluster_m``); ``cluster_n`` must divide N / tile_n.
+    """
+    _lazy_import()
+
+    if XQ.dim() != 2 or WQ.dim() != 2:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250] A/B must be 2-D, got {tuple(XQ.shape)}, {tuple(WQ.shape)}"
+        )
+    if XQ.element_size() != 1 or WQ.element_size() != 1:
+        raise RuntimeError("[FlyDSL gfx1250] A/B must be 1-byte fp8 storage")
+    M, K = XQ.shape
+    N = WQ.shape[0]
+    if K != WQ.shape[1]:
+        raise RuntimeError(f"[FlyDSL gfx1250] K mismatch: A.K={K} vs B.K={WQ.shape[1]}")
+    nb = int(num_buffers)
+    profile = (tile_m, tile_n, tile_k, m_warp, n_warp, nb)
+    if profile not in _COMPUTE_PROFILES:
+        raise RuntimeError(f"[FlyDSL gfx1250 compute] no kernel for profile {profile}")
+    num_k_tiles = K // tile_k
+    if (
+        K % tile_k
+        or K < 512
+        or num_k_tiles < nb
+        or num_k_tiles % compute_kernel_k_pair(nb, tile_n)
+    ):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 compute] K={K} needs >= 512, whole tile_k={tile_k} "
+            f"K-pairs and >= {nb} K-tiles"
+        )
+    if (
+        not 1 <= cluster_n < 16
+        or N % (tile_n * cluster_n)
+        or cluster_m * cluster_n > 16
+    ):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 compute] N={N} must be a multiple of tile_n*cluster_n="
+            f"{tile_n}*{cluster_n}, and cluster_m*cluster_n <= 16 (cluster_m="
+            f"{cluster_m})"
+        )
+    out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
+    if out_dtype is None:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250] unsupported out dtype {Out.dtype}; expected bf16/fp16"
+        )
+    # The TDM moves whole 16-byte rows of A and C.
+    if (
+        tuple(Out.shape) != (M, N)
+        or XQ.stride(1) != 1
+        or Out.stride(1) != 1
+        or XQ.stride(0) % 16
+        or Out.stride(0) % 8
+        or XQ.data_ptr() % 16
+        or Out.data_ptr() % 16
+    ):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 compute] needs a ({M}, {N}) Out and 16-byte aligned "
+            f"unit-stride rows, got XQ strides {tuple(XQ.stride())}, Out "
+            f"{tuple(Out.shape)} strides {tuple(Out.stride())}"
+        )
+    sa = _as_1d_fp32(x_scale, M, "x_scale")
+    sb = _as_1d_fp32(w_scale, N, "w_scale")
+    if M == 0:
+        return Out
+    cluster_m = resolve_cluster_m(M, tile_m, cluster_m)
+
+    k_blocks = K // SCALE_BLOCK_SIZE
+    # A reads (K/128, M) at stride M, B (N/128, K/128): one buffer serves both.
+    unit = _unit_e8m0(XQ.device, max(k_blocks * M, (N // SCALE_BLOCK_SIZE) * k_blocks))
+    specialization = (
+        tile_m,
+        tile_n,
+        tile_k,
+        m_warp,
+        n_warp,
+        1 if out_dtype == "f16" else 0,
+        nb,
+        cluster_m * cluster_n > 1,  # use_cluster
+        cluster_n,
+        True,  # is_mxscale
+        SCALE_BLOCK_SIZE,
+        1,  # split_k
+        False,  # a_preshuffle
+        1,  # persistent_n_tiles
+        False,  # fused_splitk
+        False,  # a_scale_preshuffled
+        compute_kernel_k_tiles_class(num_k_tiles),
+        False,  # b_scale_32x32
+        False,  # batched
+    )
+    stream = _fx.Stream(torch.cuda.current_stream(device=XQ.device))
+    _run_compiled(
+        _gemm_a8w8_compute_bound_launcher.lazy(),
+        _ptr_arg(Out),
+        _ptr_arg(XQ),
+        _ptr_arg(WQ),
+        _ptr_arg(unit),  # A and B block scales
+        _ptr_arg(sb),
+        M,
+        stream,
+        N,
+        K,
+        M,  # stride_ascale_k
+        XQ.stride(0),
+        Out.stride(0),
+        _ptr_arg(sa),
+        cluster_m,
+        *specialization,
+        1,  # batch
+        False,  # fuse_quant_out
+        True,  # ptpc
+        specialization_key=specialization + (False, True),
+    )
+    return Out
+
+
 def run_gemm_a8w8_bpreshuffle_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -300,7 +482,18 @@ def run_gemm_a8w8_bpreshuffle_gfx1250(
     ``partials``: see ``run_preshuffle_gemm_a8_gfx1250``."""
     cfg = parse_wmma_kernel_name(kernel_name)
     if cfg is None:
-        raise ValueError(f"[FlyDSL gfx1250] unrecognised kernelName: {kernel_name!r}")
+        compute = parse_compute_wmma_kernel_name(kernel_name)
+        if compute is None:
+            raise ValueError(
+                f"[FlyDSL gfx1250] unrecognised kernelName: {kernel_name!r}"
+            )
+        if partials is not None:
+            raise RuntimeError(
+                f"[FlyDSL gfx1250] partials needs split_k > 1, got {kernel_name!r}"
+            )
+        return run_compute_ptpc_gemm_a8_gfx1250(
+            XQ, WQ, x_scale, w_scale, Out, **compute
+        )
     return run_preshuffle_gemm_a8_gfx1250(
         XQ,
         WQ,
