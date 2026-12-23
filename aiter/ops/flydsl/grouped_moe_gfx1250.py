@@ -1254,6 +1254,7 @@ def _grouped_a8w4_tdm_moe(
     )
     ep_psum_params = None
     _tp_psum_params = None
+    _fe_presort = None
     _m_expert_tile_map = None
     if _compact:
         psum = stage2_scatter.compact_psum
@@ -1273,7 +1274,21 @@ def _grouped_a8w4_tdm_moe(
         if a_preshuffled:
             # The preshuffled-A quant path does not read tp_psum_params: route here.
             _presort = None
-        if _presort is not None:
+        if (
+            _presort is not None
+            and _presort["kind"] == "fe"
+            and int(_presort["contiguous_m"]) != int(contiguous_m)
+        ):
+            _presort = None
+        if _presort is not None and _presort["kind"] == "fe":
+            # The decode front end's final rows and psum (its quantized rows are
+            # taken below if they are in this call's A layout).
+            _fe_presort = _presort
+            _masked_m = None
+            topids_to_rows = _presort["rows_out"].view(token_num, topk)
+            psum = _presort["psum"]
+            _m_expert_tile_map = None
+        elif _presort is not None:
             # Router-provided masked rows (slot + expert * route_max_m) and counts:
             # the quant kernel derives the starts and writes psum; the GEMMs locate
             # their experts by psum search.
@@ -1528,6 +1543,18 @@ def _grouped_a8w4_tdm_moe(
             max_tok=int(stage2_scatter.max_tokens_per_rank),
             slot_stride=int(stage2_scatter.max_tokens_per_rank) * int(topk),
         )
+    elif (
+        _fe_presort is not None
+        and _fe_presort["quant_mode"] == _quant_mode
+        and int(_fe_presort["wmma_rep"]) == int(wmma_rep)
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.data_ptr() == int(_fe_presort["hidden_ptr"])
+        and _src_width == model_dim
+        and not _prequantized
+        and not _row_major_a1
+        and not _compact_ascale
+    ):
+        a1_payload, a1_scale = _fe_presort["payload"], _fe_presort["scale"]
     else:
         a1_payload, a1_scale = flydsl_moe_fused_quant_preshuffle(
             hidden_states.reshape(1, token_num, _src_width),
@@ -2043,6 +2070,8 @@ _QWEN38_SMALLM_MAX_M = 256
 # route slots itself and hands the masked rows (slot + expert * route_max_m) and the
 # per-expert counts to the next grouped MoE call on this thread; that call then skips its
 # route + psum launch and its quant kernel derives the expert starts (tp_psum). The
+# decode front end (kernels/moe_qwen38_frontend_gfx1250.py) hands over the final rows,
+# psum and quantized rows instead, and the quant kernel is skipped too. The
 # caller clears the registration after the call. CUDA-graph replay keeps whatever the
 # capture did.
 _QWEN38_PRESORT = threading.local()
@@ -2051,7 +2080,7 @@ _QWEN38_PRESORT = threading.local()
 def register_qwen38_presort(aux: dict | None) -> None:
     """``aux``: kind "masked", topk_ids (the tensor the call will get), rows (masked,
     M * topk int32), counts (1024 int32, zero past the experts), route_max_m, align,
-    experts. None clears it."""
+    experts; or kind "fe", the dict qwen38_moe_frontend returns. None clears it."""
     _QWEN38_PRESORT.aux = aux
 
 
@@ -2089,7 +2118,7 @@ def _take_qwen38_presort(topk_ids, experts, align_m):
         or tuple(aux["topk_ids"].shape) != tuple(topk_ids.shape)
         or int(aux["experts"]) != int(experts)
         or int(aux["align"]) != int(align_m)
-        or aux.get("kind") != "masked"
+        or aux.get("kind") not in ("masked", "fe")
     ):
         return None
     return aux
