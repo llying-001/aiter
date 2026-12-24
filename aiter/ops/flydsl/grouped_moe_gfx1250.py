@@ -931,6 +931,8 @@ def _grouped_a8w4_tdm_moe(
     output=None,
     dispatch_context=_THREAD_CONTEXT,
     weight_pad=0,  # channels each expert is stored with past inter_dim
+    short_tiles=0,
+    short_tiles2=0,
 ):
     import functools
 
@@ -1797,6 +1799,7 @@ def _grouped_a8w4_tdm_moe(
             quant_wmma_rep=wmma_rep2,
             persistent_workers=persistent_workers,
             persistent_lookahead=persistent_lookahead,
+            short_tiles=short_tiles,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1849,6 +1852,7 @@ def _grouped_a8w4_tdm_moe(
             mma_prio=mma_prio,
             persistent_workers=persistent_workers,
             persistent_lookahead=persistent_lookahead,
+            short_tiles=short_tiles,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1910,6 +1914,7 @@ def _grouped_a8w4_tdm_moe(
             num_buffers=num_buffers2,
             persistent_workers=persistent_workers2,
             persistent_lookahead=persistent_lookahead2,
+            short_tiles=short_tiles2,
             persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
             reuse_resident_b=int(_stage2_reuse_resident_b),
             defer_output_store_wait=defer_output_store_wait2,

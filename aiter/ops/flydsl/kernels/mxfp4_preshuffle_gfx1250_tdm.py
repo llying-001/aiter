@@ -262,6 +262,7 @@ def build_gemm_a8w4_tdm_task(
     chain_tiles=0,
     b_pad_n=0,
     b_pad_k=0,
+    short_tiles=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -330,6 +331,9 @@ def build_gemm_a8w4_tdm_task(
       frees a buffer, so they run under its last stages and its epilogue.
     - ``b_pad_n`` / ``b_pad_k``: the weights of an expert are stored with this many
       rows / columns past N / K. They only widen the strides of B and its scales.
+    - ``short_tiles`` (a8w4, m_warp 1): a tile with few valid rows computes only
+      those, rounded up to this many blocks of 16. One main loop is compiled per
+      height and the tile picks one; loads, fences and the epilogue stay as they are.
     """
     if chain_tiles:
         # tile_meta[0] is (expert, rows, slot, first, next_tile): the buffer of the
@@ -443,6 +447,12 @@ def build_gemm_a8w4_tdm_task(
     wmma_m_rep = warp_tile_m // WMMA_M
     wmma_n_rep = warp_tile_n // WMMA_N
     n_acc = wmma_m_rep * wmma_n_rep
+    HEIGHTS = [wmma_m_rep]
+    if short_tiles:
+        assert m_warp == 1 and k_waves == 1 and not a_is_fp4 and not enable_ep_scatter
+        assert not (next_stage_prefetch or lds_soa_load_interleave or rolled_drain)
+        assert wmma_m_rep % short_tiles == 0
+        HEIGHTS = list(range(short_tiles, wmma_m_rep + 1, short_tiles))
     is_prefill = tile_m == tile_n == tile_k == 256
     # The fixed placement gives each of the two k128 prefetch slots 128 VGPRs
     # (v256-v511) and the accumulators 512 (from v512). The pinned map
@@ -788,6 +798,7 @@ def build_gemm_a8w4_tdm_task(
     _epq = f"_epq{ep_quant_bits}" if ep_quant_bits else ""
     _epq += "_rmsdefer" if post_gemm2_rmsnorm else ""
     _persistent = f"_pw{persistent_workers}" if persistent_workers else ""
+    _persistent += f"_short{short_tiles}" if short_tiles else ""
     _packed_expert_map = "_packedemap" if packed_expert_map else ""
     _contiguous_chunks = "_contigtasks" if persistent_contiguous_chunks else ""
     _resident_b = "_residentb" if reuse_resident_b else ""
@@ -1803,8 +1814,11 @@ def build_gemm_a8w4_tdm_task(
             rocdl.sched_barrier(0)
 
         front_wm = (wmma_m_rep + 1) // 2
-        FRONT = list(range(front_wm))
-        BACK = list(range(front_wm, wmma_m_rep))
+        # 16-row blocks the main loop being emitted computes, see short_tiles.
+        active_wm = [wmma_m_rep]
+
+        def set_active_wm(rows16):
+            active_wm[0] = rows16
 
         # WMMA held back as a closing pure-MFMA group, covering the next k128's
         # REUSE fence; the prefetch reads interleave with the preceding groups.
@@ -1981,10 +1995,12 @@ def build_gemm_a8w4_tdm_task(
                 ]
                 sa_v = [
                     load_sa(lds_addr.sa, sm, ksl, kt)
-                    for sm in range_constexpr(sa_pairs)
+                    for sm in range_constexpr((active_wm[0] + 1) // 2)
                 ]
                 slot.sb.store(Vec.from_elements(sb_v + sb_v[: SB_WIDTH - sb_pairs]))
-                slot.sa.store(Vec.from_elements(sa_v + sa_v[: SA_WIDTH - sa_pairs]))
+                slot.sa.store(
+                    Vec.from_elements(sa_v + sa_v[:1] * (SA_WIDTH - len(sa_v)))
+                )
             if const_expr(a_is_fp4 and interleaved_lds_load):
                 # Alternate equal 32-byte A/B chunks. DS_GROUP controls only
                 # scheduling hints; it must not select the load order.
@@ -2001,7 +2017,7 @@ def build_gemm_a8w4_tdm_task(
                         b_parts[wn * 2].shuffle(b_parts[wn * 2 + 1], list(range(16)))
                     )
             elif const_expr(not interleaved_lds_load):
-                for wm in range_constexpr(wmma_m_rep):
+                for wm in range_constexpr(active_wm[0]):
                     slot.a[wm].store(load_a(lds_addr.a, wm, ksl))
                 for wn in range_constexpr(wmma_n_rep):
                     slot.b[wn].store(load_b(lds_addr.b, wn, ksl))
@@ -2038,8 +2054,8 @@ def build_gemm_a8w4_tdm_task(
         ):
             """Compute one k128 while optionally loading the next LDS slot."""
             reuse_cur_rmem = load_nxt_fn is not None and next_rmem is cur_rmem
-            first_rows = FRONT
-            second_rows = BACK
+            first_rows = list(range(min(front_wm, active_wm[0])))
+            second_rows = list(range(front_wm, active_wm[0]))
             # These ranges emit real WMMAs, not scheduling hints. Never clamp
             # invalid counts: doing so can skip or repeat accumulator updates.
             assert isinstance(pre_fence_mma, int) and pre_fence_mma >= 0
@@ -2159,14 +2175,16 @@ def build_gemm_a8w4_tdm_task(
                     previous = current
                 return counts
 
-            def emit_hints(ksl, tail_mfma=0, pre_fence_mma=0, mma_count=n_acc):
+            def emit_hints(ksl, tail_mfma=0, pre_fence_mma=0):
+                mma_count = active_wm[0] * wmma_n_rep
+                state_ds = STATE_DS - (wmma_m_rep - active_wm[0]) * DS_A
                 has_next = ksl + 1 < kws or (
                     ksl + 1 == kws and next_stage_lds_addr is not None
                 )
                 if const_expr(ksl == 0 and not rmem_preloaded):
                     # Initial operands must be loaded before their first MMA.
                     # A carried slot needs no leading DS group.
-                    rocdl.sched_dsrd(STATE_DS)
+                    rocdl.sched_dsrd(state_ds)
                 # The caller already scheduled ksl0_prefix_mma, or KSL1's
                 # fixed prefix + wmma_in_barrier. It also reserves the fence
                 # tail (ksl0_fence_mma on the tuned 256^3 path). FIRST is extra
@@ -2182,7 +2200,7 @@ def build_gemm_a8w4_tdm_task(
                         mma_groups.append(count)
                         mma_total -= count
                 ds_groups = []
-                ds_total = STATE_DS if has_next else 0
+                ds_total = state_ds if has_next else 0
                 first_ds = min(sched_ds_first, ds_total)
                 if const_expr(first_ds > 0):
                     rocdl.sched_dsrd(first_ds)
@@ -2613,14 +2631,25 @@ def build_gemm_a8w4_tdm_task(
                     tdm_ops.tensor_wait(TDM_PER * ahead_n)
                     stage(kt)
 
+            def by_height(mainloop, i=0):
+                """The main loop for the tile's rows, rounded up to short_tiles blocks
+                of 16: the blocks past them are padding, whose WMMAs are left out."""
+                set_active_wm(HEIGHTS[i])
+                if const_expr(i + 1 == len(HEIGHTS)):
+                    mainloop()
+                elif rocdl.readfirstlane(T.i32, mn_oob) <= HEIGHTS[i] * WMMA_M:
+                    mainloop()
+                else:
+                    by_height(mainloop, i + 1)
+
             # This is a compile-time selection. The interleaved version has one
             # mainloop body and no wave-parity branch.
             if const_expr(chain_tiles):
                 for g in range_constexpr(len(job_waves)):
                     if owns(job_waves[g]):
-                        chained_mainloop(job_waves[g])
+                        by_height(lambda waves=job_waves[g]: chained_mainloop(waves))
             else:
-                run_mainloop(bool(interleaved_lds_load_on))
+                by_height(lambda: run_mainloop(bool(interleaved_lds_load_on)))
 
             if const_expr(k_waves > 1):
                 # Every group is past its last LDS input read once this fence
@@ -3407,6 +3436,7 @@ def launch_gemm_a8w4_tdm(
     persistent_lookahead: Constexpr[int] = 0,
     b_pad_n: Constexpr[int] = 0,
     b_pad_k: Constexpr[int] = 0,
+    short_tiles: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3493,6 +3523,7 @@ def launch_gemm_a8w4_tdm(
         tile_meta=tile_meta if persistent_lookahead else None,
         b_pad_n=b_pad_n,
         b_pad_k=b_pad_k,
+        short_tiles=short_tiles,
     )
     if persistent_lookahead:
         assert persistent_workers and direct_expert_map and packed_expert_map
