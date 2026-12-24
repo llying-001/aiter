@@ -933,6 +933,8 @@ def _grouped_a8w4_tdm_moe(
     weight_pad=0,  # channels each expert is stored with past inter_dim
     short_tiles=0,
     short_tiles2=0,
+    dynamic_tasks=0,
+    dynamic_tasks2=0,
 ):
     import functools
 
@@ -1309,6 +1311,8 @@ def _grouped_a8w4_tdm_moe(
     _tp_psum_params = None
     _fe_presort = None
     _m_expert_tile_map = None
+    # Only the psum launch sets the counters: other paths keep fixed shares.
+    _task_counter = _task_counter2 = None
     if _compact:
         psum = stage2_scatter.compact_psum
     elif _fuse_ep_route_quant:
@@ -1395,7 +1399,7 @@ def _grouped_a8w4_tdm_moe(
         # _align_m, not tile_m: gemm2 may tile M more coarsely than gemm1, and a
         # start aligned only to tile_m would let a gemm2 tile cross an expert
         # boundary (see the divisibility check above).
-        _starts, psum, _, _m_expert_tile_map = contiguous_psum_remap(
+        _starts, psum, _contiguous_m_t, _m_expert_tile_map = contiguous_psum_remap(
             _masked_m,
             topids_to_rows,
             E,
@@ -1407,7 +1411,12 @@ def _grouped_a8w4_tdm_moe(
             ep_scatter_params=ep_scatter_params,
             row_to_token=_apre_row_to_token,
             topk=int(topk),
+            task_counters=2 if (dynamic_tasks or dynamic_tasks2) else 0,
         )
+        if dynamic_tasks:
+            _task_counter = _contiguous_m_t[1:2]
+        if dynamic_tasks2:
+            _task_counter2 = _contiguous_m_t[2:3]
         psum = psum.to(torch.int32).contiguous()
     if _compact or _fuse_ep_route_quant or _fuse_psum_quant:
         _m_expert_tile_map = None
@@ -1800,6 +1809,7 @@ def _grouped_a8w4_tdm_moe(
             persistent_workers=persistent_workers,
             persistent_lookahead=persistent_lookahead,
             short_tiles=short_tiles,
+            task_counter=_task_counter,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1853,6 +1863,7 @@ def _grouped_a8w4_tdm_moe(
             persistent_workers=persistent_workers,
             persistent_lookahead=persistent_lookahead,
             short_tiles=short_tiles,
+            task_counter=_task_counter,
             m_expert_tile_map=_m_expert_tile_map,
             expert_tile_m=min(tile_m, tile_m2),
             packed_expert_map=int(_packed_expert_map),
@@ -1915,6 +1926,7 @@ def _grouped_a8w4_tdm_moe(
             persistent_workers=persistent_workers2,
             persistent_lookahead=persistent_lookahead2,
             short_tiles=short_tiles2,
+            task_counter=_task_counter2,
             persistent_contiguous_chunks=int(_stage2_contiguous_tasks),
             reuse_resident_b=int(_stage2_reuse_resident_b),
             defer_output_store_wait=defer_output_store_wait2,
@@ -3293,14 +3305,20 @@ def _get_compiled_contiguous_psum():
 
 
 @functools.cache
-def _get_compiled_contiguous_psum_remap(packed_expert_map: bool, max_experts: int):
+def _get_compiled_contiguous_psum_remap(
+    packed_expert_map: bool, max_experts: int, task_counters: int = 0
+):
     """Compile and cache the contiguous prefix-sum + row-remap kernel."""
     from aiter.ops.flydsl.kernels.moe_contiguous_psum import (
         build_moe_contiguous_psum_remap_module,
     )
 
     # The handle of the AOT cache entry: a hit never builds the kernel.
-    return build_moe_contiguous_psum_remap_module.lazy(packed_expert_map, max_experts)
+    # Without counters the arguments, so the keys of stored entries, stay as they were.
+    counters = (task_counters,) if task_counters else ()
+    return build_moe_contiguous_psum_remap_module.lazy(
+        packed_expert_map, max_experts, *counters
+    )
 
 
 @functools.cache
@@ -3454,19 +3472,23 @@ def contiguous_psum_remap(
     ep_scatter_params: dict | None = None,
     row_to_token: torch.Tensor | None = None,
     topk: int = 1,
+    task_counters: int = 0,
 ):
     """Tile-aligned psum and in-place masked-row -> contiguous-row remap.
 
     With ``ep_scatter_params`` (gather_w/tis/ep_rowmap/topk/max_tok/slot_stride)
     the same pass also scatters the gemm2-fused EP row map, reusing the final row
     it just computed.
+
+    ``task_counters``: that many int32 behind the returned ``contiguous_m[0]`` are set
+    to 0 (not with ``ep_scatter_params``).
     """
     device = masked_m.device
     experts = int(experts)
     masked_m_i32 = masked_m[:experts].to(torch.int32)
     starts = torch.empty(experts, dtype=torch.int32, device=device)
     psum = torch.empty(experts, dtype=torch.int32, device=device)
-    contiguous_m_t = torch.empty(1, dtype=torch.int32, device=device)
+    contiguous_m_t = torch.empty(1 + task_counters, dtype=torch.int32, device=device)
     topids_flat = topids_to_rows.reshape(-1)
     expert_tile_map = (
         torch.empty(
@@ -3532,6 +3554,7 @@ def contiguous_psum_remap(
     launch = _get_compiled_contiguous_psum_remap(
         bool(packed_expert_map),
         _tdm_align_up(experts, MAX_EXPERTS_PER_BLOCK),
+        int(task_counters),
     )
     _run_compiled(
         launch,

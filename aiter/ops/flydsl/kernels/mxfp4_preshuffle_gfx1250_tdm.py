@@ -201,6 +201,13 @@ def _pack_bytes_i32(byte_vals):
 assert WN_PER_MX_BLOCK_EP * 16 == EP_SCALE_BLOCK
 
 
+@fx.struct
+class _TaskClaims:
+    """LDS of dynamic_tasks: the task a workgroup runs next, by turn."""
+
+    task: fx.Array[fx.Int32, 2, 16]
+
+
 def build_gemm_a8w4_tdm_task(
     *,
     K,
@@ -3097,7 +3104,8 @@ def build_gemm_a8w4_tdm_task(
                                         _scale_lds + (_sc_byte + mx_blk),
                                     )
                 else:
-                    for wm in range_constexpr(wmma_m_rep):
+
+                    def stage_rows(wm):
                         row_rel = wmb + wm * 16 + lane16
                         for wn in range_constexpr(output_n_rep):
                             col_rel = wnb + wn * 16 + kgrp * 8
@@ -3154,6 +3162,14 @@ def build_gemm_a8w4_tdm_task(
                                     (row_rel * STORE_PITCH + col_rel) * 2,
                                     hv_i32,
                                 )
+
+                    for wm in range_constexpr(wmma_m_rep):
+                        if const_expr(short_tiles):
+                            # Rows past the expert's last are not stored.
+                            if wmb + wm * 16 < mn_oob:
+                                stage_rows(wm)
+                        else:
+                            stage_rows(wm)
 
             # -- Shared LDS -> global --
             # Unlike standalone GEMM, fused quant also uses a TDM output store.
@@ -3437,6 +3453,7 @@ def launch_gemm_a8w4_tdm(
     b_pad_n: Constexpr[int] = 0,
     b_pad_k: Constexpr[int] = 0,
     short_tiles: Constexpr[int] = 0,
+    dynamic_tasks: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3469,6 +3486,7 @@ def launch_gemm_a8w4_tdm(
     # tile lookup. The body then takes both from here instead of loading them. 2 adds
     # defer_c_wait, 3 chain_tiles (build_gemm_a8w4_tdm_task).
     tile_meta = [None]
+    lds_base = [None]  # the worker loop owns the LDS where it keeps claims there
     gemm_task, block, _kname, cluster_m, layout = build_gemm_a8w4_tdm_task(
         K=K,
         tile_m=tile_m,
@@ -3521,6 +3539,7 @@ def launch_gemm_a8w4_tdm(
         # A chained tile issues loads right in front of branches.
         tdm_snop=int(persistent_lookahead == 3),
         tile_meta=tile_meta if persistent_lookahead else None,
+        lds_base=lds_base if dynamic_tasks else None,
         b_pad_n=b_pad_n,
         b_pad_k=b_pad_k,
         short_tiles=short_tiles,
@@ -3534,6 +3553,11 @@ def launch_gemm_a8w4_tdm(
             else "_ahead" + ("_dcw" if layout["defer_c_wait"] else "")
         )
         assert persistent_lookahead < 3 or expert_tile_m == tile_m
+    if dynamic_tasks:
+        # Every tile of the map holds rows, so every task runs the body's barriers.
+        assert persistent_lookahead == 2 and expert_tile_m == tile_m
+        assert not enable_ep_scatter
+        _kname += "_dyn"
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
     @flyc.kernel(name=_kname, known_block_size=[block, 1, 1])
@@ -3610,6 +3634,40 @@ def launch_gemm_a8w4_tdm(
             n_tiles = ceildiv(i32_n, tile_n)
             tasks = m_tiles * n_tiles
             tile_info = fx.recast_iter(i64_ptr, arg_m_expert_tile_map)
+        if const_expr(dynamic_tasks):
+            # Tasks cost what their rows cost (short_tiles), so nobody owns a fixed
+            # share: a worker starts with the task of its number and takes the next
+            # one from a counter in global memory, claimed when a tile starts. Lane
+            # 0 claims for the workgroup and hands the number over in LDS; the
+            # barriers of the tile lie between its store and the reads. Two turns
+            # of LDS: a wave may still read a claim when lane 0 stores the next.
+            # Nobody waits for another workgroup.
+            counter = fx.recast_iter(i32_ptr, arg_ep_row_map)
+            smem = fx.SharedAllocator(static=True)
+            lds_base[0] = smem.allocate(layout["arena_total"])._ptr
+            claims = smem.allocate(_TaskClaims).peek().task.ptr
+            task = fx.Int32(fx.block_idx.x)
+            turn = fx.Int32(0)
+            # Unsigned: a counter that holds garbage ends the loop.
+            while fx.Uint32(task) < fx.Uint32(tasks):
+                m_tile, n_tile = tile_of_task(task, m_tiles, n_tiles)
+                info = fx.Int64(tile_info[m_tile])
+                if fx.Int32(fx.thread_idx.x) == 0:
+                    claims[turn] = persistent_workers + fx.atomic_add(
+                        counter, fx.Int32(1), syncscope="agent"
+                    )
+                expert = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(info)))
+                end = fx.Int32(
+                    rocdl.readfirstlane(T.i32, fx.Int32(info >> fx.Int64(32)))
+                )
+                set_tile_meta(expert & 0x7FFFFFFF, end - m_tile * tile_m)
+                run_task(m_tile, n_tile, 0)
+                task = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(claims[turn])))
+                turn = 1 - turn
+            if const_expr(layout["defer_c_wait"]):
+                # The last output store still reads this workgroup's LDS.
+                tdm_ops.tensor_wait(0)
+        elif const_expr(persistent_lookahead):
             ahead = fx.make_rmem_tensor(2, fx.Int32)
 
             def read_ahead(task_id):

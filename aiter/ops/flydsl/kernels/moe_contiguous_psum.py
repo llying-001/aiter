@@ -231,7 +231,9 @@ def build_moe_contiguous_psum_module():
 @aot_factory("moe_contiguous_psum_remap")
 @functools.cache
 def build_moe_contiguous_psum_remap_module(
-    packed_expert_map: bool = False, max_experts: int = MAX_REMAP_EXPERTS
+    packed_expert_map: bool = False,
+    max_experts: int = MAX_REMAP_EXPERTS,
+    task_counters: int = 0,
 ):
     """JIT launcher: contiguous psum + in-place masked-to-contiguous row remap.
 
@@ -245,6 +247,9 @@ def build_moe_contiguous_psum_remap_module(
     Every load is issued before the first wait: the counts (a wave scans its
     ``max_experts / 16`` consecutive experts with xor shuffles, the waves' totals
     meet in LDS) and the block's routes.
+
+    ``task_counters``: that many int32 behind ``contiguous_m[0]`` are set to 0, for
+    GEMMs whose workers take their tasks from a counter.
 
     Requires ``experts <= max_experts``, a multiple of the block.
     """
@@ -260,6 +265,7 @@ def build_moe_contiguous_psum_remap_module(
         name=(
             f"moe_contiguous_psum_remap_e{max_experts}"
             f"{'_packed' if packed_expert_map else ''}"
+            f"{f'_ctr{task_counters}' if task_counters else ''}"
         ),
         known_block_size=[MAX_EXPERTS_PER_BLOCK, 1, 1],
     )
@@ -363,6 +369,8 @@ def build_moe_contiguous_psum_remap_module(
                     p_p[expert_ids[i]] = expert_starts[i] + fx.Int32(counts[i])
             if tid == 0:
                 c_p[0] = (total > fx.Int32(tile_v)).select(total, fx.Int32(tile_v))
+                for i in range_constexpr(task_counters):
+                    c_p[1 + i] = zero
         gpu.barrier()
 
         # Use map to find experts instead of binary search
