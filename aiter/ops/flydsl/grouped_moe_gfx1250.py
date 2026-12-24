@@ -2536,9 +2536,11 @@ def _qwen38_smallm_rows():
 
 @functools.cache
 def _qwen38_prefill_rows():
-    if not os.path.exists(_QWEN38_PREFILL_CSV):
+    # AITER_QWEN38_PREFILL_TILES: another table of the same columns, for tuning.
+    path = os.environ.get("AITER_QWEN38_PREFILL_TILES") or _QWEN38_PREFILL_CSV
+    if not os.path.exists(path):
         return ()
-    with open(_QWEN38_PREFILL_CSV, newline="") as f:
+    with open(path, newline="") as f:
         return tuple(csv.DictReader(f))
 
 
@@ -2777,6 +2779,8 @@ def resolve_tdm_tiles(
         tdm_kw["persistent_lookahead2"] = _as_int(
             cfg_row.get("persistent_lookahead2"), 0
         )
+        for knob in ("short_tiles", "short_tiles2", "dynamic_tasks", "dynamic_tasks2"):
+            tdm_kw[knob] = _as_int(cfg_row.get(knob), 0)
         # split_k1/split_k2 split each GEMM's K across that many wave groups
         # inside one workgroup (k_waves); the grid stays the same. Blank or 0
         # (the model_configs/ merge fills a column an older table lacks with
