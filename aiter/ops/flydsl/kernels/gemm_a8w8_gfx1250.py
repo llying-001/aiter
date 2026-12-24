@@ -73,7 +73,26 @@ def launch_gemm_a8w8(
     k_tail: Constexpr[bool] = False,
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
+    k_tiles: Constexpr[int] = 0,
+    loads_ahead: Constexpr[int] = 0,
 ):
+    # loads_ahead > 0: the pipeline for few rows (ptpc only). A wave of the plain
+    # kernel loads a K step from LDS only after the WMMA of the step before it,
+    # so a 16-row tile waits out both latencies K / 128 times. Here k_tiles, the
+    # k-tiles of a split-k chunk, is a compile-time constant and the K loop is
+    # unrolled: all num_buffers tiles and the scales are in flight before the
+    # first wait, and the LDS loads run loads_ahead steps ahead of their WMMA,
+    # across k-tiles too. The products are added in the order of the plain
+    # kernel, so the output has the same bits.
+    if bool(loads_ahead) != bool(k_tiles):
+        raise ValueError(
+            "[FlyDSL gfx1250] loads_ahead and k_tiles go together, got "
+            f"{loads_ahead}, {k_tiles}"
+        )
+    if loads_ahead and (is_mxscale or batched or cluster_m > 1 or cluster_n > 1):
+        raise ValueError(
+            "[FlyDSL gfx1250] loads_ahead is for the ptpc kernel without cluster"
+        )
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
     # output and arg_scale_out the row-major [M, (B*N)//32] e8m0 scale -- the
@@ -153,6 +172,18 @@ def launch_gemm_a8w8(
     K_WS = tile_k // WMMA_K
     warp_tile_m = tile_m // m_warp
     warp_tile_n = tile_n // n_warp
+    if (
+        tile_m < 1
+        or tile_n < 1
+        or tile_k < 1
+        or tile_m % (m_warp * WMMA_M)
+        or tile_n % (n_warp * WMMA_N)
+        or tile_k % WMMA_K
+    ):
+        raise ValueError(
+            f"[FlyDSL gfx1250] a wave of t{tile_m}x{tile_n}x{tile_k} "
+            f"mw{m_warp}_nw{n_warp} has no whole {WMMA_M}x{WMMA_N}x{WMMA_K} blocks"
+        )
     wmma_m_rep = warp_tile_m // WMMA_M
     wmma_n_rep = warp_tile_n // WMMA_N
     sa_opsel = mx32 and not a_scale_preshuffled and wmma_m_rep % 2 == 0
@@ -161,6 +192,28 @@ def launch_gemm_a8w8(
     sb_loads = wmma_n_rep // 2 if sb_opsel else wmma_n_rep
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
+    # Wave 0 loads A and wave 1 loads B: a lone wave would never load B.
+    if not 2 <= num_waves <= 32:
+        raise ValueError(
+            "[FlyDSL gfx1250] a workgroup has 2 to 32 waves, got "
+            f"mw{m_warp} x nw{n_warp}"
+        )
+    if num_buffers < 2:
+        raise ValueError(f"[FlyDSL gfx1250] needs 2 buffers, got {num_buffers}")
+    if loads_ahead:
+        # A wave has at most one TDM load a buffer in flight. DSCNT counts to 63.
+        ds_in_flight = loads_ahead * 4 * (wmma_m_rep + wmma_n_rep)
+        if not (
+            num_buffers <= min(8, k_tiles)
+            and ds_in_flight <= 63
+            and k_tiles * K_WS <= 64
+        ):
+            raise ValueError(
+                "[FlyDSL gfx1250] loads_ahead needs num_buffers <= min(8, k_tiles), "
+                "at most 63 LDS loads in flight and at most 64 K steps, got "
+                f"{num_buffers} buffers, {k_tiles} k-tiles, {ds_in_flight} loads, "
+                f"{k_tiles * K_WS} steps"
+            )
     block = num_waves * WAVE
 
     LDS_PAD_A = 16
@@ -247,6 +300,7 @@ def launch_gemm_a8w8(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + (f"_la{loads_ahead}_kt{k_tiles}" if loads_ahead else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -869,6 +923,47 @@ def launch_gemm_a8w8(
                 if const_expr(nxt_ks is not None):
                     b_left, sb_k, sa_k = nxt_b_left, nxt_sb_k, nxt_sa_k
 
+        def _load_step(buf, ks):
+            wt = [_rmem(16, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
+            act = [_rmem(16, load_a(buf, wm, ks)) for wm in range_constexpr(wmma_m_rep)]
+            return act, wt
+
+        def compute_loads_ahead():
+            for i in range_constexpr(min(num_buffers, k_tiles)):
+                issue(i, i)
+            scales = issue_ptpc_scale_loads()
+            bufs = [_bidx(_buf_ptr(i)) for i in range_constexpr(num_buffers)]
+            total = k_tiles * K_WS
+            steps = []
+
+            def _advance(t):
+                kt, ks = t // K_WS, t % K_WS
+                if const_expr(ks == 0):
+                    # Tile kt - 1 is read by every wave behind this barrier, so
+                    # its slot can take the next tile.
+                    refill = kt - 1 + num_buffers
+                    if const_expr(kt > 0 and refill < k_tiles):
+                        rocdl.s_wait_dscnt(0)
+                    issued = min(k_tiles, num_buffers + max(kt - 1, 0))
+                    pipeline_fence(outstanding=issued - kt - 1, use_cluster=False)
+                    if const_expr(kt > 0 and refill < k_tiles):
+                        issue(refill % num_buffers, refill)
+                    rocdl.sched_barrier(0)
+                steps.append(_load_step(bufs[kt % num_buffers], ks))
+                rocdl.sched_barrier(0)
+
+            for t in range_constexpr(min(loads_ahead, total)):
+                _advance(t)
+            for t in range_constexpr(total):
+                left = min(total, t + loads_ahead) - t - 1
+                rocdl.s_wait_dscnt(left * 4 * (wmma_m_rep + wmma_n_rep))
+                act, wt = steps[t]
+                _mma_rows(list(range(wmma_m_rep)), act, wt, None, None)
+                rocdl.sched_barrier(0)
+                if const_expr(t + loads_ahead < total):
+                    _advance(t + loads_ahead)
+            return scales
+
         def compute_ktile(buf, sbuf, prefetch_kt):
             if const_expr(use_quadrant):
                 compute_ktile_quad(buf, sbuf, prefetch_kt)
@@ -938,27 +1033,30 @@ def launch_gemm_a8w8(
             preload_scales()
         if const_expr(use_cluster):
             cluster.cluster_barrier()
-        for i in range_constexpr(num_buffers - 1):
-            issue(i, i)
-        n_steady = K_TILES - (num_buffers - 1)
-        for kt in range(n_steady):
-            s = kt % num_buffers
-            pbuf = _buf_ptr(s)
-            buf = _bidx(pbuf)
-            pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
-            compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
-            if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
-                cluster.cluster_barrier()
         scale_regs = None
-        for j in range_constexpr(num_buffers - 1):
-            kt = n_steady + j
-            s = kt % num_buffers
-            pbuf = _buf_ptr(s)
-            buf = _bidx(pbuf)
-            pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
-            if const_expr(not is_mxscale and j == num_buffers - 2):
-                scale_regs = issue_ptpc_scale_loads()
-            compute_ktile(buf, _scale_buf(pbuf, kt), None)
+        if const_expr(loads_ahead > 0):
+            scale_regs = compute_loads_ahead()
+        else:
+            for i in range_constexpr(num_buffers - 1):
+                issue(i, i)
+            n_steady = K_TILES - (num_buffers - 1)
+            for kt in range(n_steady):
+                s = kt % num_buffers
+                pbuf = _buf_ptr(s)
+                buf = _bidx(pbuf)
+                pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
+                compute_ktile(buf, _scale_buf(pbuf, kt), kt + (num_buffers - 1))
+                if const_expr(use_cluster) and kt % num_buffers == num_buffers - 1:
+                    cluster.cluster_barrier()
+            for j in range_constexpr(num_buffers - 1):
+                kt = n_steady + j
+                s = kt % num_buffers
+                pbuf = _buf_ptr(s)
+                buf = _bidx(pbuf)
+                pipeline_fence(outstanding=(num_buffers - 2 - j), use_cluster=False)
+                if const_expr(not is_mxscale and j == num_buffers - 2):
+                    scale_regs = issue_ptpc_scale_loads()
+                compute_ktile(buf, _scale_buf(pbuf, kt), None)
 
         accs = None
         if const_expr(is_mxscale):

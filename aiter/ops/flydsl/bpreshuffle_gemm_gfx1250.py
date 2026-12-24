@@ -29,6 +29,7 @@ _fx = None
 
 _WMMA_K = 128
 _SUPPORTED_NUM_BUFFERS = (2, 3, 4)
+_LOADS_AHEAD_NUM_BUFFERS = (2, 3, 4, 5, 6, 7, 8)
 _OUT_DTYPE_NAME = {torch.bfloat16: "bf16", torch.float16: "f16"}
 _MAX_SPLIT_K = 8
 
@@ -75,6 +76,7 @@ def run_preshuffle_gemm_a8_gfx1250(
     cluster_m: int = 1,
     cluster_n: int = 1,
     split_k: int = 1,
+    loads_ahead: int = 0,
     partials: Tensor | None = None,
 ) -> Tensor:
     """Run the gfx1250 WMMA a8w8 bpreshuffle (ptpc) GEMM; writes into ``Out``.
@@ -82,6 +84,9 @@ def run_preshuffle_gemm_a8_gfx1250(
     XQ: (M, K) FP8 E4M3. WQ: (N, K) FP8 E4M3, 16x16 ``shuffle_weight``.
     x_scale: per-token fp32 ``(M,)`` or ``(M, 1)``. w_scale: per-channel fp32
     ``(N,)`` or ``(N, 1)``. ``Out``: (M, N) bf16/f16.
+
+    ``loads_ahead`` > 0: the kernel whose LDS loads run that many K steps ahead of
+    their WMMA, for few rows; up to 8 buffers, same bits (see the kernel).
 
     ``partials``, for ``split_k > 1`` and a dense ``Out`` only: a contiguous fp32
     ``(split_k, M, N)`` buffer that receives the split-K partials, which are then
@@ -127,10 +132,11 @@ def run_preshuffle_gemm_a8_gfx1250(
 
     # Validate (tuned names always pass); fail loudly rather than silently clamp.
     nb = int(num_buffers)
-    if nb not in _SUPPORTED_NUM_BUFFERS:
+    loads_ahead = int(loads_ahead)
+    buffers = _LOADS_AHEAD_NUM_BUFFERS if loads_ahead else _SUPPORTED_NUM_BUFFERS
+    if nb not in buffers:
         raise RuntimeError(
-            f"[FlyDSL gfx1250] num_buffers must be one of {_SUPPORTED_NUM_BUFFERS}, "
-            f"got {nb}"
+            f"[FlyDSL gfx1250] num_buffers must be one of {buffers}, got {nb}"
         )
     if K % (split_k * tile_k) != 0:
         raise RuntimeError(
@@ -210,6 +216,8 @@ def run_preshuffle_gemm_a8_gfx1250(
         False,  # b_scale_32x32
         False,  # k_tail
     )
+    # fuse_quant_out, k_tiles, loads_ahead; the plain kernel takes the defaults
+    ahead = (False, num_k_tiles, loads_ahead) if loads_ahead else ()
     stream = _fx.Stream(torch.cuda.current_stream(device=XQ.device))
     _run_compiled(
         gemm_a8w8_launcher.lazy(),
@@ -229,7 +237,8 @@ def run_preshuffle_gemm_a8_gfx1250(
         1,  # batch (runtime)
         *gemm_spec[14:],
         _ptr_arg(Out),  # arg_scale_out
-        specialization_key=gemm_spec,
+        *ahead,
+        specialization_key=gemm_spec + ahead,
     )
     if partials is not None and not defer_reduce:
         _launch_splitk_reduce(partials, Out, out_dtype, stream)
@@ -278,19 +287,20 @@ def reduce_splitk_partials_gfx1250(partials: Tensor, Out: Tensor) -> Tensor:
 
 
 # flydsl_bpreshuffle_wmma_t{tm}x{tn}x{tk}_mw{mw}_nw{nw}_nb{nb}_sk{sk}_cm{cm}_cn{cn}
+# and an optional _la{D}: LDS loads D K steps ahead of their WMMA (cm1_cn1 only).
 _KERNEL_NAME_RE = re.compile(
     r"^flydsl_bpreshuffle_wmma_"
     r"t(?P<tile_m>\d+)x(?P<tile_n>\d+)x(?P<tile_k>\d+)_"
     r"mw(?P<m_warp>\d+)_nw(?P<n_warp>\d+)_"
     r"nb(?P<num_buffers>\d+)_sk(?P<split_k>\d+)_"
-    r"cm(?P<cluster_m>\d+)_cn(?P<cluster_n>\d+)$"
+    r"cm(?P<cluster_m>\d+)_cn(?P<cluster_n>\d+)(?:_la(?P<loads_ahead>[1-9]))?$"
 )
 
 
 def parse_wmma_kernel_name(name: str):
     """Parse a flydsl_bpreshuffle_wmma_ kernelName into its config dict, or None."""
     m = _KERNEL_NAME_RE.fullmatch(name)
-    return {k: int(v) for k, v in m.groupdict().items()} if m else None
+    return {k: int(v or 0) for k, v in m.groupdict().items()} if m else None
 
 
 # flydsl_bpreshuffle_compute_wmma_t{tm}x{tn}x{tk}_mw{mw}_nw{nw}_nb{nb}_sk1_cm{cm}_cn{cn}
@@ -518,5 +528,6 @@ def run_gemm_a8w8_bpreshuffle_gfx1250(
         cluster_n=cfg["cluster_n"],
         m_warp=cfg["m_warp"],
         n_warp=cfg["n_warp"],
+        loads_ahead=cfg["loads_ahead"],
         partials=partials,
     )
