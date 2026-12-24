@@ -227,7 +227,7 @@ def frontend_launch_shape(m: int, block_iters: int):
     tokens (one per wave) and is its own cluster; above, every cluster of ceil(m / 8)
     workgroups routes all m tokens (one per wave). Either way every cluster plans all m
     tokens itself, and the quant units are spread over all clusters' waves."""
-    redundant = m <= REDUNDANT_TOKENS
+    redundant = -(-m // WAVES_PER_BLOCK) if m <= REDUNDANT_TOKENS else 0
     bpc = 1 if redundant else -(-m // WAVES_PER_BLOCK)
     clusters = -(-(m * block_iters) // (bpc * WAVES_PER_BLOCK))
     id_loads = -(-(m * SLOTS) // (BLOCK_THREADS * IDS_PER_LOAD))
@@ -240,7 +240,7 @@ def build_qwen38_moe_frontend_module(
     feat_dim: int,
     wmma_rep: int,
     quant_mode: str,
-    redundant: bool,
+    redundant: int,
     id_loads: int = ID_LOADS,
     mask_dwords: int = MASK_DWORDS,
 ):
@@ -253,7 +253,7 @@ def build_qwen38_moe_frontend_module(
     n_groups = L.block_iters
     module_name = (
         f"qwen38_moe_frontend_fd{feat_dim}_r{wmma_rep}_{quant_mode}_{L.native_tag}"
-        f"{'_red' if redundant else ''}_il{id_loads}_md{mask_dwords}"
+        f"{f'_red{redundant}' if redundant else ''}_il{id_loads}_md{mask_dwords}"
     )
 
     @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
@@ -316,7 +316,7 @@ def build_qwen38_moe_frontend_module(
             num_records_bytes=fx.Int32(m) * (LOGIT_STRIDE * 4),
         )
         if const_expr(redundant):
-            tokens = [wave]
+            tokens = [wave + i * WAVES_PER_BLOCK for i in range(redundant)]
         else:
             tokens = [lbid * WAVES_PER_BLOCK + wave]
         loaded = [_load_logits(l_rsrc, t, m_u, lane) for t in tokens]
