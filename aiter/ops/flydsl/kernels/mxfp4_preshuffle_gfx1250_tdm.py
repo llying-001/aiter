@@ -260,6 +260,8 @@ def build_gemm_a8w4_tdm_task(
     out_store_cpol=0,
     explicit_k_waves=0,
     chain_tiles=0,
+    b_pad_n=0,
+    b_pad_k=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -326,6 +328,8 @@ def build_gemm_a8w4_tdm_task(
       worker's tiles form one endless ring of ``num_buffers`` LDS buffers. The
       loads of the next tile's first stages start as soon as the current tile
       frees a buffer, so they run under its last stages and its epilogue.
+    - ``b_pad_n`` / ``b_pad_k``: the weights of an expert are stored with this many
+      rows / columns past N / K. They only widen the strides of B and its scales.
     """
     if chain_tiles:
         # tile_meta[0] is (expert, rows, slot, first, next_tile): the buffer of the
@@ -795,6 +799,7 @@ def build_gemm_a8w4_tdm_task(
         _prefence += f"_ksl0prefix{ksl0_prefix_mma}"
     _prefence += "_ab2"
     _kwaves = f"_kw{k_waves}" if k_waves > 1 else ""
+    _bpad = f"_bpad{b_pad_n}x{b_pad_k}" if b_pad_n or b_pad_k else ""
     _malign = f"_ma{m_align}" if m_align else ""
     _defer_output_store_wait = (
         "_deferstorewait" if persistent_workers and defer_output_store_wait else ""
@@ -816,7 +821,7 @@ def build_gemm_a8w4_tdm_task(
         f"{_prefence}_earlyacc"
         f"{_defer_output_store_wait}"
         f"{_packed_expert_map}"
-        f"{_direct_expert_map}{_malign}{_kwaves}"
+        f"{_direct_expert_map}{_malign}{_kwaves}{_bpad}"
         f"{'_ipf' if INST_PREFETCH else ''}"
         f"{f'_cpol{out_store_cpol}' if out_store_cpol else ''}"
     )
@@ -867,9 +872,9 @@ def build_gemm_a8w4_tdm_task(
         if const_expr(INST_PREFETCH and not persistent_workers):
             prefetch_kernel_code(block // WAVE)
         A_KROW = K // A_PACK
-        Kp16 = (K // 2) * 16
+        Kp16 = ((K + b_pad_k) // 2) * 16
         # Scale dwords per 32-row B super-row: one per k128, padded K included.
-        K4 = K128 * 32
+        K4 = ceildiv(K + b_pad_k, WMMA_K) * 32
 
         tid = fx.thread_idx.x
         bid_x = task_id if persistent_workers else fx.block_idx.x
@@ -1012,8 +1017,8 @@ def build_gemm_a8w4_tdm_task(
             has_work = has_work & in_expert
             expert = in_expert.select(expert, n_experts)
         eb64 = fx.Int64(expert)
-        B_BATCH_ROWS = n64 // 16
-        N_SUPERS = ceildiv(n64, 32)
+        B_BATCH_ROWS = (n64 + b_pad_n) // 16
+        N_SUPERS = ceildiv(n64 + b_pad_n, 32)
         # Compact dest rows arrive on the dispatch wire's padded pitch, so the A
         # row stride is not K bytes and the scale row stride is not K/128 dwords.
         A_GROW = a_row_stride_bytes if a_row_stride_bytes else A_KROW
@@ -3400,6 +3405,8 @@ def launch_gemm_a8w4_tdm(
     ds_first_n: Constexpr[int] = -1,  # -1: per-shape HYPER_PARAMS default
     mma_prio: Constexpr[int] = 0,
     persistent_lookahead: Constexpr[int] = 0,
+    b_pad_n: Constexpr[int] = 0,
+    b_pad_k: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3484,6 +3491,8 @@ def launch_gemm_a8w4_tdm(
         # A chained tile issues loads right in front of branches.
         tdm_snop=int(persistent_lookahead == 3),
         tile_meta=tile_meta if persistent_lookahead else None,
+        b_pad_n=b_pad_n,
+        b_pad_k=b_pad_k,
     )
     if persistent_lookahead:
         assert persistent_workers and direct_expert_map and packed_expert_map

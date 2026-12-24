@@ -118,7 +118,6 @@ def test_layout_and_quant(m, wmma_rep, align, groups, kind):
         experts=EXPERTS,
         contiguous_m=cm,
         tile_m=align,
-        wmma_rep=wmma_rep,
         expert_tile_m=tile,
         groups_per_wave=groups,
     )
@@ -139,9 +138,9 @@ def test_layout_and_quant(m, wmma_rep, align, groups, kind):
         source_topk=TOPK,
     )
     assert torch.equal(payload[0][ref_rows], ref_payload.reshape(-1, HIDDEN)[ref_rows])
+    # Row-major here, interleaved over the 16 rows of a WMMA tile there.
     assert torch.equal(
-        _scale_rows(scale, ref_rows, wmma_rep),
-        _scale_rows(ref_scale, ref_rows, wmma_rep),
+        scale.view(torch.int32)[0][ref_rows], _scale_rows(ref_scale, ref_rows, wmma_rep)
     )
 
 

@@ -3718,7 +3718,7 @@ def token_multidest_eligible(token_num: int, topk: int) -> bool:
 # on (Qwen3.8-Flash-Next's MoE) takes it; other MoEs past topk 8 keep the route
 # kernel.
 _COMPACT_MULTIDEST_SHAPES = frozenset({(2560, 11)})
-_COMPACT_MULTIDEST_MIN_TOKENS = 2048
+_COMPACT_MULTIDEST_MIN_TOKENS = 1025
 
 
 def compact_multidest_eligible(
@@ -3726,7 +3726,7 @@ def compact_multidest_eligible(
 ) -> bool:
     """``token_multidest_eligible`` for a call that passes ``row_to_token`` (the
     compact scale path): past topk 8 it also takes the measured (model_dim, topk)
-    from 2048 tokens at wmma_rep >= 2."""
+    from 1025 tokens at wmma_rep >= 2."""
     return token_multidest_eligible(token_num, topk) or (
         (int(model_dim), int(topk)) in _COMPACT_MULTIDEST_SHAPES
         and int(token_num) >= _COMPACT_MULTIDEST_MIN_TOKENS
@@ -3825,7 +3825,6 @@ def flydsl_moe_plan_quant(
     experts: int,
     contiguous_m: int,
     tile_m: int,
-    wmma_rep: int,
     quant_mode: str = "fp8",
     expert_tile_m: int | None = None,
     groups_per_wave: int | None = None,
@@ -3835,9 +3834,10 @@ def flydsl_moe_plan_quant(
     Returns (payload, scale, psum, rows, expert map): what
     ``flydsl_moe_fused_quant_preshuffle`` writes for the layout of
     ``contiguous_psum_remap`` (expert starts aligned to ``tile_m``, its packed expert map
-    of ``expert_tile_m`` rows a tile, None without one), except that an expert's rows are
-    in token order. An id outside [0, experts), e.g. -1 in a pad row, takes no row; the
-    routes of an id repeated within a token share its first row.
+    of ``expert_tile_m`` rows a tile, None without one), except that the scales are
+    row-major (GEMM1's ``row_major_ascale``) and an expert's rows in token order. An id
+    outside [0, experts), e.g. -1 in a pad row, takes no row; the routes of an id repeated
+    within a token share its first row.
     """
     from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import _quant_layout
     from aiter.ops.flydsl.kernels.moe_plan_quant_gfx1250 import plan_quant_shape
@@ -3847,9 +3847,7 @@ def flydsl_moe_plan_quant(
     feat_dim, device = hidden.shape[1], hidden.device
     if tile_m & (tile_m - 1):
         raise ValueError(f"tile_m must be a power of two, got {tile_m}")
-    if contiguous_m % (16 * wmma_rep):
-        raise ValueError(f"contiguous_m={contiguous_m} does not hold whole scale tiles")
-    layout = _quant_layout(feat_dim, quant_mode, wmma_rep)
+    layout = _quant_layout(feat_dim, quant_mode, 1)
     route_tokens, groups_per_wave, blocks = plan_quant_shape(
         token_num, layout.block_iters, groups_per_wave
     )
@@ -3859,9 +3857,7 @@ def flydsl_moe_plan_quant(
         device=device,
     )
     scale = torch.empty(
-        (1, contiguous_m // wmma_rep, feat_dim // 32 * wmma_rep),
-        dtype=torch.uint8,
-        device=device,
+        (1, contiguous_m, feat_dim // 32), dtype=torch.uint8, device=device
     )
     psum = torch.empty(experts, dtype=torch.int32, device=device)
     rows = torch.empty((token_num, topk), dtype=torch.int32, device=device)
@@ -3877,7 +3873,6 @@ def flydsl_moe_plan_quant(
     _dispatch_compiled(
         _get_compiled_plan_quant(
             feat_dim,
-            wmma_rep,
             quant_mode,
             int(experts),
             int(topk),

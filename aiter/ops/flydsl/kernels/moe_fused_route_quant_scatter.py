@@ -604,6 +604,13 @@ def _emit_quant_block_loop(c: SimpleNamespace) -> None:
     # putting a per-iteration guard back above would produce invalid IR.
     # One quant result (payload_val + e8m0_scale) is written to every destination
     # row in ``c.dests``.
+    store_scales = getattr(c, "store_scales", None)
+    if const_expr(store_scales is not None):
+        # The caller stores the scales of all iterations together.
+        for mx_block, payload_val, _ in quant_results:
+            _emit_payload_stores(c, dst_payload, payload_val, mx_block)
+        store_scales([e8m0_scale for _, _, e8m0_scale in quant_results])
+        return
     for mx_block, payload_val, e8m0_scale in quant_results:
         _emit_quant_result_stores(c, dst_payload, mx_block, payload_val, e8m0_scale)
 

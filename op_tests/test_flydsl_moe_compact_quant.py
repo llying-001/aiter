@@ -3,7 +3,7 @@
 
 """Token-once MX quant of the gfx1250 grouped MoE above topk 8.
 
-From 2048 tokens at wmma_rep >= 2, a model_dim 2560 topk 11 MoE (Qwen3.8-Flash-
+From 1025 tokens at wmma_rep >= 2, a model_dim 2560 topk 11 MoE (Qwen3.8-Flash-
 Next) quantizes each token once: the token-multidest kernel writes the payload to
 every routed row and one compact e8m0 row per token, and the scale rebuild lays
 them out as gemm1 reads them. The route kernel it replaces quantizes every route;
@@ -134,8 +134,7 @@ def _compact_quant(hidden, rows, topk, cm, wmma_rep, mode, tile_k):
     "dim,tokens,topk,wmma_rep,taken",
     [
         (2560, 1024, 11, 4, False),
-        (2560, 2047, 11, 4, False),
-        (2560, 2048, 11, 4, True),
+        (2560, 1025, 11, 4, True),
         (2560, 2048, 11, 2, True),
         (2560, 16384, 11, 8, True),
         (2560, 4096, 11, 1, False),
@@ -173,6 +172,8 @@ def test_gate_follows_multidest_switch(monkeypatch):
 @pytest.mark.parametrize(
     "tokens,valid,topk,dim,mode,wmma_rep,tile_k",
     [
+        (1025, 1025, 11, 2560, "fp8", 4, 128),
+        (1500, 1477, 11, 2560, "fp8", 4, 256),
         (2048, 2048, 11, 2560, "fp8", 4, 128),
         (2100, 2077, 11, 2560, "fp8", 4, 256),
         (2049, 2000, 11, 2560, "fp8", 2, 128),
@@ -249,11 +250,11 @@ def _grouped_moe_runner():
 
 @pytest.mark.parametrize(
     "tokens,data_format",
-    [(2047, "a8w4"), (2048, "a8w4"), (3000, "a8w4"), (2048, "a4w4")],
+    [(1024, "a8w4"), (1025, "a8w4"), (3000, "a8w4"), (2048, "a4w4")],
 )
 def test_fused_moe_matches_route_quant(monkeypatch, tokens, data_format):
     """Qwen3.8-Flash-Next's MoE (512 routed experts and the shared one, topk 11)
-    through fused_moe: from 2048 tokens the grouped MoE quantizes each token once,
+    through fused_moe: from 1025 tokens the grouped MoE quantizes each token once,
     and its output is bitwise that of the per-route quant, which
     AITER_FLYDSL_TOKEN_MULTIDEST_QUANT=0 selects."""
     _require_gfx1250()
@@ -289,7 +290,7 @@ def test_fused_moe_matches_route_quant(monkeypatch, tokens, data_format):
             use_bias=False,
             shared_experts=1,
         )
-        assert bool(compact_calls) is (tokens >= 2048)
+        assert bool(compact_calls) is (tokens > 1024)
 
         compact_calls.clear()
         monkeypatch.setenv("AITER_FLYDSL_TOKEN_MULTIDEST_QUANT", "0")

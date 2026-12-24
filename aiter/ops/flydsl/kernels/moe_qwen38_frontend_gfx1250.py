@@ -78,8 +78,9 @@ MASK_WORDS = N_ROUTED * MASK_DWORDS
 # Every wave scans the routed experts itself, EXPERTS_PER_LANE consecutive ones per lane.
 EXPERTS_PER_LANE = N_ROUTED // WAVE
 MAX_ROUTES = MAX_TOKENS * SLOTS
-ROUTE_ITERS = -(-MAX_ROUTES // BLOCK_THREADS)
-KEY_DEAD = -2147483647
+# Ids a lane takes per load when a workgroup reads all of them back.
+IDS_PER_LOAD = 4
+ID_LOADS = -(-MAX_ROUTES // (BLOCK_THREADS * IDS_PER_LOAD))
 LOG2E = 1.4426950408889634
 
 assert MASK_WORDS % BLOCK_THREADS == 0 and EXPERTS_PER_LANE * WAVE == N_ROUTED
@@ -112,6 +113,25 @@ def _wave_max_i32(x):
     for dist in (16, 8, 4, 2, 1):
         x = fx.max(x, x.shuffle_xor(fx.Int32(dist), fx.Int32(WAVE)))
     return x
+
+
+def _sort_descending(keys):
+    """Batcher's merge exchange over a power-of-two list of values."""
+    keys = list(keys)
+    n = len(keys)
+    p = n // 2
+    while p > 0:
+        q, r, d = n // 2, 0, p
+        while True:
+            for i in range(n - d):
+                if i & p == r:
+                    a, b = keys[i], keys[i + d]
+                    keys[i], keys[i + d] = fx.max(a, b), fx.min(a, b)
+            if q == p:
+                break
+            d, q, r = q - p, q // 2, p
+        p //= 2
+    return keys
 
 
 def _rank_below(masks, e, t, mask_dwords):
@@ -163,15 +183,15 @@ def _route_topk(raws, shared_raw, lane, shared_scale):
             keys.append((o - 0x8000) * 65536 + (fx.Int32(65535 - (q * 4 + j)) - col0))
     shared_logit = fx.Int32(shared_raw).bitcast(fx.Float32)
 
+    # A lane's keys in order: each pass then only looks at the lanes' first ones, and the
+    # lane that held the largest moves its list up.
+    keys = _sort_descending(keys)[:TOPK]
     ids_k = []
     e_k = []
     denom = fx.Float32(0.0)
     lmax = None
     for k in range_constexpr(TOPK):
-        lm = keys[0]
-        for j in range_constexpr(1, 16):
-            lm = fx.max(lm, keys[j])
-        kmax = _wave_max_i32(lm)
+        kmax = _wave_max_i32(keys[0])
         idx = fx.Int32(65535) - (kmax & 0xFFFF)
         ob = (kmax >> 16) + 0x8000
         hb = (ob >= 0x8000).select(ob & 0x7FFF, fx.Int32(0xFFFF) - ob)
@@ -183,7 +203,8 @@ def _route_topk(raws, shared_raw, lane, shared_scale):
         ids_k.append(idx)
         e_k.append(e)
         if const_expr(k + 1 < TOPK):
-            keys = [(kk == kmax).select(fx.Int32(KEY_DEAD), kk) for kk in keys]
+            taken = keys[0] == kmax
+            keys = [taken.select(b, a) for a, b in zip(keys, keys[1:])]
     inv = fx.Float32(1.0) / denom
     sig = (
         fx.Float32(1.0)
@@ -201,7 +222,7 @@ def _route_topk(raws, shared_raw, lane, shared_scale):
 
 def frontend_launch_shape(m: int, block_iters: int):
     """Launch and build parameters at m tokens: (workgroups per cluster, clusters,
-    redundant routing, route_iters, mask_dwords). A quant unit is one token's K group of
+    redundant routing, id_loads, mask_dwords). A quant unit is one token's K group of
     ``block_iters``, one per wave. Up to REDUNDANT_TOKENS every workgroup routes all
     tokens (one per wave) and is its own cluster; above, every cluster of ceil(m / 8)
     workgroups routes all m tokens (one per wave). Either way every cluster plans all m
@@ -209,9 +230,9 @@ def frontend_launch_shape(m: int, block_iters: int):
     redundant = m <= REDUNDANT_TOKENS
     bpc = 1 if redundant else -(-m // WAVES_PER_BLOCK)
     clusters = -(-(m * block_iters) // (bpc * WAVES_PER_BLOCK))
-    route_iters = -(-(m * SLOTS) // BLOCK_THREADS)
+    id_loads = -(-(m * SLOTS) // (BLOCK_THREADS * IDS_PER_LOAD))
     mask_dwords = -(-m // 32)
-    return bpc, clusters, redundant, route_iters, mask_dwords
+    return bpc, clusters, redundant, id_loads, mask_dwords
 
 
 @functools.cache
@@ -220,19 +241,19 @@ def build_qwen38_moe_frontend_module(
     wmma_rep: int,
     quant_mode: str,
     redundant: bool,
-    route_iters: int = ROUTE_ITERS,
+    id_loads: int = ID_LOADS,
     mask_dwords: int = MASK_DWORDS,
 ):
-    """The plan sized for M tokens: ``route_iters`` = ceil(11 M / 256), ``mask_dwords`` =
+    """The plan sized for M tokens: ``id_loads`` = ceil(11 M / 1024), ``mask_dwords`` =
     ceil(M / 32)."""
-    assert 1 <= route_iters <= ROUTE_ITERS and 1 <= mask_dwords <= MASK_DWORDS
+    assert 1 <= id_loads <= ID_LOADS and 1 <= mask_dwords <= MASK_DWORDS
     L = _quant_layout(feat_dim, quant_mode, wmma_rep)
     if not L.use_pk8 or L.warps_per_block != WAVES_PER_BLOCK:
         raise NotImplementedError("the Qwen3.8 MoE front end needs gfx1250 pk8, wave32")
     n_groups = L.block_iters
     module_name = (
         f"qwen38_moe_frontend_fd{feat_dim}_r{wmma_rep}_{quant_mode}_{L.native_tag}"
-        f"{'_red' if redundant else ''}_ri{route_iters}_md{mask_dwords}"
+        f"{'_red' if redundant else ''}_il{id_loads}_md{mask_dwords}"
     )
 
     @flyc.kernel(name=module_name, known_block_size=[BLOCK_THREADS, 1, 1])
@@ -360,23 +381,36 @@ def build_qwen38_moe_frontend_module(
             cluster.cluster_barrier()
             fx.memory_fence(syncscope="cluster", ordering=fx.AtomicOrdering.Acquire)
 
-            # All ids into LDS and the per-expert token bitmask.
-            for it in range_constexpr(route_iters):
-                j = fx.Int32(tid) + it * BLOCK_THREADS
-                live = j < n_routes
-                jc = live.select(j, c0_i32)
-                e_j = fx.Int32(
-                    buffer_ops.buffer_load(ids_rsrc, jc, vec_width=1, dtype=i32)
-                )
-                t_j = fx.Uint32(jc) // SLOTS
-                k_j = fx.Uint32(jc) - t_j * SLOTS
-                if live:
-                    ids_lds[jc] = e_j
-                if live & (k_j < TOPK):
-                    _lds_atomic_or_i32(
-                        masks + (e_j * mask_dwords + fx.Int32(t_j >> 5)),
-                        fx.Int32(1) << fx.Int32(t_j & 31),
+            # All ids into LDS and the per-expert token bitmask, in one round of loads.
+            # A load past the end moves back to end with the ids, and the lane skips
+            # those that belong to others.
+            firsts = [
+                fx.Int32(tid + it * BLOCK_THREADS) * IDS_PER_LOAD
+                for it in range_constexpr(id_loads)
+            ]
+            bases = [fx.min(first, n_routes - IDS_PER_LOAD) for first in firsts]
+            id_vecs = [
+                fx.Vector(
+                    buffer_ops.buffer_load(
+                        ids_rsrc, base, vec_width=IDS_PER_LOAD, dtype=i32
                     )
+                )
+                for base in bases
+            ]
+            for first, base, id_vec in zip(firsts, bases, id_vecs):
+                for q in range_constexpr(IDS_PER_LOAD):
+                    j = base + q
+                    e_j = fx.Int32(id_vec[q])
+                    t_j = fx.Uint32(j) // SLOTS
+                    k_j = fx.Uint32(j) - t_j * SLOTS
+                    live = j >= first
+                    if live:
+                        ids_lds[j] = e_j
+                    if live & (k_j < TOPK):
+                        _lds_atomic_or_i32(
+                            masks + (e_j * mask_dwords + fx.Int32(t_j >> 5)),
+                            fx.Int32(1) << fx.Int32(t_j & 31),
+                        )
             gpu.barrier()
 
         # ---- plan: every wave scans the routed experts itself (lane l: experts l + 32 i, so
@@ -660,7 +694,7 @@ def qwen38_moe_frontend(
     )
     psum = torch.empty(EXPERTS, dtype=torch.int32, device=dev)
     rows_out = torch.empty(numel, dtype=torch.int32, device=dev)
-    bpc, clusters, redundant, route_iters, mask_dwords = frontend_launch_shape(
+    bpc, clusters, redundant, id_loads, mask_dwords = frontend_launch_shape(
         m, _quant_layout(feat_dim, quant_mode, wmma_rep).block_iters
     )
     ids_scr = torch.empty(
@@ -670,7 +704,7 @@ def qwen38_moe_frontend(
     )
     _run_compiled(
         build_qwen38_moe_frontend_module(
-            feat_dim, wmma_rep, quant_mode, redundant, route_iters, mask_dwords
+            feat_dim, wmma_rep, quant_mode, redundant, id_loads, mask_dwords
         ),
         ptr_arg(logits),
         ptr_arg(hidden),

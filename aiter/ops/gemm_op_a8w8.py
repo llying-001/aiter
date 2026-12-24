@@ -1073,9 +1073,10 @@ def gemm_a8w8_bpreshuffle(
 
 
 # Qwen3.8-Flash-Next FP8 projections above 256 rows on gfx1250: the compute-bound
-# kernel in its ptpc mode, with cluster multicast, where it beats the tuned row. Keyed
-# like the tuned table; a row serves every M above the previous row of its shape up to
-# its own, and an empty kernelName keeps the tuned row. The file name stays out of the
+# kernel in its ptpc mode, with cluster multicast, where it beats the tuned row, or a
+# ptpc kernel for the batches the tuned table's padded lookup skips. Keyed like the tuned
+# table; a row serves every M above the previous row of its shape up to its own, and an
+# empty kernelName keeps the tuned row. The file name stays out of the
 # model_configs/ tuned-file glob. The match is by shape, so MiniMax-M3's 2560x6144
 # takes these rows too (same bits, faster than its tuned rows), and they come before
 # a tuned file set through AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE for these shapes.

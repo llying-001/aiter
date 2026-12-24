@@ -89,7 +89,7 @@ def launch_gemm_a8w8_256x256(
     ``ptpc``: per-token / per-channel FP8, as ``gemm_a8w8_gfx1250``'s ptpc
     epilogue computes it. The block-128 K loop runs on unit e8m0 scales (127):
     ``arg_scale_a`` points at them for both operands, sized for
-    ``max(M * K/128, N/128 * K/128)`` bytes with ``stride_ascale_k`` = M.
+    ``max(stride_ascale_k * K/128, N/128 * K/128)`` bytes, ``stride_ascale_k`` >= M.
     ``arg_scale_b`` is then the fp32 ``[N]`` weight scale and ``arg_out`` the
     fp32 ``[M]`` activation scale; the accumulators are multiplied by the
     weight scale, then the activation scale, before the store."""
@@ -147,12 +147,11 @@ def launch_gemm_a8w8_256x256(
     assert not ptpc or (
         block_size == 128
         and split_k == 1
-        and persistent_n_tiles == 1
         and not fused_splitk
         and not a_preshuffle
         and not batched
         and not fuse_quant_out
-    ), "ptpc needs block-128 unit scales, split_k=1, one tile and row-major A"
+    ), "ptpc needs block-128 unit scales, split_k=1 and row-major A"
     SA_SUPERS = tile_m // 32
     SB_SUPERS = tile_n // 32
     K_WS = tile_k // WMMA_K

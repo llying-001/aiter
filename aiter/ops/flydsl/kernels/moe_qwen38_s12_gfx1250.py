@@ -84,6 +84,7 @@ def build_s12_tasks(
     rolled_drain,
     ds_first_n,
     mma_prio,
+    w_pad=0,
     lds_holder=None,
     meta_holder=None,
     a_ready_holder=None,
@@ -91,7 +92,8 @@ def build_s12_tasks(
     """The two tile bodies and the launch geometry ``(task1, task2, block,
     waves1, waves2, n_tiles1, n_tiles2, lds_bytes, attrs)``. The GEMM2 body's
     A / A-scale waves call ``a_ready_holder[0]`` before their first A load;
-    its B loads do not wait."""
+    its B loads do not wait. ``w_pad``: the stored experts are this much wider
+    than K2 (GEMM1's N, gate and up together, by twice that)."""
     common = dict(
         tile_m=tile_m,
         out_is_f16=out_is_f16,
@@ -138,6 +140,7 @@ def build_s12_tasks(
         k_waves=k_waves1,
         explicit_k_waves=int(k_waves1 > 1),
         out_store_cpol=SCOPE_DEV,
+        b_pad_n=2 * w_pad,
         **common,
     )
     task2, block2, _, _, layout2 = build_gemm_a8w4_tdm_task(
@@ -154,6 +157,7 @@ def build_s12_tasks(
         # GEMM2's A is GEMM1's output: no A loads in its prologue, before the wait.
         tdm_as_in_prologue=0,
         a_ready=a_ready_holder,
+        b_pad_k=w_pad,
         **common,
     )
     assert N1 % tile_n1 == 0 and N2 % tile_n2 == 0
@@ -222,6 +226,7 @@ def launch_moe_qwen38_s12(
     rolled_drain: Constexpr[int],
     ds_first_n: Constexpr[int],
     mma_prio: Constexpr[int],
+    w_pad: Constexpr[int],
 ):
     """``arg_out`` is the (contiguous_m, N2) GEMM2 output, ``arg_a2`` /
     ``arg_a2_scale`` the GEMM1 output (fp8 payload, preshuffled e8m0 scales)
@@ -271,6 +276,7 @@ def launch_moe_qwen38_s12(
         rolled_drain=rolled_drain,
         ds_first_n=ds_first_n,
         mma_prio=mma_prio,
+        w_pad=w_pad,
         lds_holder=lds_holder,
         meta_holder=meta_holder,
         a_ready_holder=a_ready_holder,
@@ -292,6 +298,7 @@ def launch_moe_qwen38_s12(
         name=(
             f"moe_qwen38_s12_t{tile_m}_n{tile_n1}x{tile_n2}_w{n_warp1}x{n_warp2}"
             f"_kw{k_waves1}_b{num_buffers1}x{num_buffers2}_K{K1}x{K2}_act{stage1_act}"
+            f"{f'_wpad{w_pad}' if w_pad else ''}"
         ),
         known_block_size=[block, 1, 1],
     )

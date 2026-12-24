@@ -6,7 +6,7 @@
 In place of the route, psum + remap and quant launches: from ``topk_ids`` (M, topk) it
 writes ``psum`` (E,) and ``rows_out`` (M * topk,) of the contiguous layout (expert starts
 aligned to ``tile_m``, an expert's rows in token order, DROPPED_ROUTE_ROW for an id outside
-[0, E)) and the MX payload / interleaved e8m0 scales of every routed row, through the quant
+[0, E)) and the MX payload / row-major e8m0 scales of every routed row, through the quant
 kernels' own ``_emit_quant_block_loop``. With ``expert_map`` it also writes the packed map
 of contiguous_psum_remap, for GEMMs that look their expert up by tile: per
 ``expert_tile_m`` rows, the expert (bit 31 past its first tile) and the end of its rows.
@@ -36,9 +36,9 @@ from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
     _SCALE_RSRC_MAX_BYTES,
     BLOCK_THREADS,
     _emit_quant_block_loop,
+    _pack_block_group_dword,
     _quant_layout,
     _token_multidest_live_rows,
-    _token_multidest_scale_base,
 )
 from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
 from aiter.ops.flydsl.kernels.tensor_shim import (
@@ -77,7 +77,7 @@ def _lds_atomic_add(ptr, value):
 def plan_quant_shape(m: int, block_iters: int, groups_per_wave: int | None = None):
     """(route_tokens, groups_per_wave, workgroups) at m tokens."""
     if groups_per_wave is None:
-        groups_per_wave = 1 if m <= 256 else 2 if m <= 512 else 5
+        groups_per_wave = 2 if m <= 400 else 5
     waves = m * (block_iters // groups_per_wave)
     return (
         -(-m // TOKEN_STEP) * TOKEN_STEP,
@@ -90,7 +90,6 @@ def plan_quant_shape(m: int, block_iters: int, groups_per_wave: int | None = Non
 @functools.cache
 def build_moe_plan_quant_module(
     feat_dim: int,
-    wmma_rep: int,
     quant_mode: str,
     experts: int,
     topk: int,
@@ -99,17 +98,20 @@ def build_moe_plan_quant_module(
     expert_map: bool = False,
 ):
     """The kernel for at most ``route_tokens`` tokens."""
-    L = _quant_layout(feat_dim, quant_mode, wmma_rep)
+    L = _quant_layout(feat_dim, quant_mode, 1)
     if not L.use_pk8 or L.warps_per_block != WAVES_PER_BLOCK:
         raise NotImplementedError("the MoE plan + quant needs gfx1250 pk8, wave32")
     assert route_tokens <= MAX_TOKENS and topk <= MAX_TOPK
     assert L.block_iters % groups_per_wave == 0
+    # A wave's K group is two dwords of scales, a row a whole number of groups.
+    assert L.mx_blocks_per_wave_iter == 8 and feat_dim % 256 == 0
+    scale_dwords = feat_dim // 128
     n_parts = L.block_iters // groups_per_wave
     id_loads = -(-(route_tokens * topk) // (BLOCK_THREADS * IDS_PER_LOAD))
     per_lane = -(-experts // WAVE)
     slots = per_lane * WAVE
     module_name = (
-        f"moe_plan_quant_fd{feat_dim}_r{wmma_rep}_{quant_mode}_{L.native_tag}"
+        f"moe_plan_quant_fd{feat_dim}_{quant_mode}_{L.native_tag}"
         f"_e{experts}_k{topk}_t{route_tokens}_g{groups_per_wave}"
         f"{'_map' if expert_map else ''}"
     )
@@ -138,7 +140,6 @@ def build_moe_plan_quant_module(
     ):
         i32 = T.i32
         c0_i32 = fx.Int32(0)
-        c16_i32 = fx.Int32(16)
 
         tid = fx.Uint32(fx.thread_idx.x)
         bid = fx.Uint32(fx.block_idx.x)
@@ -300,17 +301,42 @@ def build_moe_plan_quant_module(
                 for k in range_constexpr(topk)
             ]
         )
-        scales = [
-            _token_multidest_scale_base(
-                row,
-                fx.Int32(L.rows_per_tile),
-                fx.Int32(L.dst_scale_dwords_per_row),
-                c16_i32,
-            )
-            for row in rows
-        ]
         live = q_ok & any_live
-        scale_records = live.select(fx.Int32(_SCALE_RSRC_MAX_BYTES), c0_i32)
+        scale_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            fx.Int64(ptrtoint(grouped_scale)),
+            num_records_bytes=live.select(fx.Int32(_SCALE_RSRC_MAX_BYTES), c0_i32),
+        )
+
+        def store_scales(groups):
+            """The scales of the wave's K groups, row-major: lane ``n k + i`` of the store
+            sequence takes the two dwords of group i of n in the row of route k."""
+            n = len(groups)
+            pairs = []
+            for scale in groups:
+                packed = fx.Int32(_pack_block_group_dword(qc, scale)).ir_value()
+                pairs.append(
+                    [
+                        fx.Int32(rocdl.readlane(i32, packed, fx.Int32(at).ir_value()))
+                        for at in (0, WAVE // 2)
+                    ]
+                )
+            for first in range_constexpr(0, n * topk, WAVE):
+                unit = lane + first
+                k = unit // n
+                i = unit - k * n
+                row, (low, high) = fx.Int32(rows[0]), pairs[0]
+                for at in range_constexpr(1, topk):
+                    row = (k == at).select(fx.Int32(rows[at]), row)
+                for at in range_constexpr(1, n):
+                    low = (i == at).select(pairs[at][0], low)
+                    high = (i == at).select(pairs[at][1], high)
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements([low, high], fx.Int32),
+                    scale_rsrc,
+                    row * scale_dwords + fx.Int32((group0 + i) * 2),
+                    mask=unit < n * topk,
+                )
+
         qc = SimpleNamespace(
             i32=i32,
             f32=T.f32,
@@ -343,22 +369,11 @@ def build_moe_plan_quant_module(
             c_elems_per_lane=fx.Int32(L.elems_per_lane),
             c_payload_bytes_per_block=fx.Int32(L.payload_bytes_per_block),
             c_payload_bytes_per_lane=fx.Int32(L.payload_bytes_per_lane),
-            c_wmma_rep=fx.Int32(wmma_rep),
             block_in_wave=block_in_wave,
             lane_in_block=lane_in_block,
             is_block_lead=lane_in_block == c0_i32,
-            payload_dests=[SimpleNamespace(payload_row_i32=row) for row in rows],
-            dests=[
-                SimpleNamespace(payload_row_i32=row, scale_row_dword_base=sc)
-                for row, sc in zip(rows, scales)
-            ],
-            scale_t=ptr_buf_tensor(
-                grouped_scale, fx.Int8, num_records_bytes=scale_records
-            ),
-            scale_rsrc=buffer_ops.create_buffer_resource_from_addr(
-                fx.Int64(ptrtoint(grouped_scale)), num_records_bytes=scale_records
-            ),
-            scale_pack_dwords=L.lanes_per_mx_block == 4,
+            dests=[SimpleNamespace(payload_row_i32=row) for row in rows],
+            store_scales=store_scales,
             hidden_chunks=1,
             chunk_prefetch=None,
             # The emitter's slice loads, in its order: the ones issued at kernel start.

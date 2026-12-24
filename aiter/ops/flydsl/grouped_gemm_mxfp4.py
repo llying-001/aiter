@@ -171,6 +171,8 @@ def flydsl_grouped_gemm_a8w4_masked(
     m_expert_tile_map=None,
     expert_tile_m=0,
     packed_expert_map=0,
+    w_pad_n=0,
+    w_pad_k=0,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -180,6 +182,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     current one; 2 also leaves the output store of a tile in flight under the first
     loads of the next, which takes more LDS where both do not fit side by side. 3
     chains the tiles: the loads of a tile start while the one before it finishes.
+    w_pad_n / w_pad_k: rows / columns each expert's weights hold past N / K.
     Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
     innermost 32 FP4 values packed into 16 bytes.
     """
@@ -409,6 +412,8 @@ def flydsl_grouped_gemm_a8w4_masked(
         int(ds_first_n),
         _select_bool_env("AITER_FLYDSL_MMA_PRIO", mma_prio),
         persistent_lookahead,
+        int(w_pad_n),
+        int(w_pad_k),
     )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,

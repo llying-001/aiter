@@ -14,6 +14,7 @@ from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .mxfp8_bpreshuffle_gemm_gfx1250 import BLOCK_K as SCALE_BLOCK_SIZE
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     _gemm_a8w8_compute_bound_launcher,
+    check_persistent_n_tiles,
     compute_kernel_k_pair,
     compute_kernel_k_tiles_class,
     gemm_a8w8_launcher,
@@ -292,14 +293,15 @@ def parse_wmma_kernel_name(name: str):
     return {k: int(v) for k, v in m.groupdict().items()} if m else None
 
 
-# flydsl_bpreshuffle_compute_wmma_t{tm}x{tn}x{tk}_mw{mw}_nw{nw}_nb{nb}_sk1_cm{cm}_cn{cn}:
-# the compute-bound mxfp8_128 kernel in its ptpc mode (split_k 1 only).
+# flydsl_bpreshuffle_compute_wmma_t{tm}x{tn}x{tk}_mw{mw}_nw{nw}_nb{nb}_sk1_cm{cm}_cn{cn}
+# and an optional _ps{ps}: the compute-bound mxfp8_128 kernel in its ptpc mode (split_k 1
+# only), a workgroup computing ps N tiles one after the other.
 _COMPUTE_KERNEL_NAME_RE = re.compile(
     r"^flydsl_bpreshuffle_compute_wmma_"
     r"t(?P<tile_m>\d+)x(?P<tile_n>\d+)x(?P<tile_k>\d+)_"
     r"mw(?P<m_warp>\d+)_nw(?P<n_warp>\d+)_"
     r"nb(?P<num_buffers>\d+)_sk1_"
-    r"cm(?P<cluster_m>\d+)_cn(?P<cluster_n>\d+)$"
+    r"cm(?P<cluster_m>\d+)_cn(?P<cluster_n>\d+)(?:_ps(?P<persistent_n_tiles>\d+))?$"
 )
 # (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) the compute-bound kernel builds.
 _COMPUTE_PROFILES = (
@@ -314,7 +316,7 @@ _COMPUTE_PROFILES = (
 def parse_compute_wmma_kernel_name(name: str):
     """Parse a flydsl_bpreshuffle_compute_wmma_ kernelName, or None."""
     m = _COMPUTE_KERNEL_NAME_RE.fullmatch(name)
-    return {k: int(v) for k, v in m.groupdict().items()} if m else None
+    return {k: int(v or 1) for k, v in m.groupdict().items()} if m else None
 
 
 @capture_scoped_cache
@@ -346,6 +348,7 @@ def run_compute_ptpc_gemm_a8_gfx1250(
     n_warp: int = 2,
     cluster_m: int = 1,
     cluster_n: int = 1,
+    persistent_n_tiles: int = 1,
 ) -> Tensor:
     """``run_preshuffle_gemm_a8_gfx1250`` on the compute-bound 256x256 / 128x256
     kernel (split_k 1); writes into ``Out``.
@@ -354,7 +357,8 @@ def run_compute_ptpc_gemm_a8_gfx1250(
     multiplies by exactly 1, and its epilogue applies ``w_scale`` then ``x_scale``
     as the ptpc kernel does: per K block of 128 the accumulation order is the same,
     so the output is bitwise that of a split_k 1 ptpc kernel. ``cluster_m`` is
-    fitted to M (``resolve_cluster_m``); ``cluster_n`` must divide N / tile_n.
+    fitted to M (``resolve_cluster_m``); ``cluster_n * persistent_n_tiles`` must divide
+    N / tile_n.
     """
     _lazy_import()
 
@@ -393,6 +397,7 @@ def run_compute_ptpc_gemm_a8_gfx1250(
             f"{tile_n}*{cluster_n}, and cluster_m*cluster_n <= 16 (cluster_m="
             f"{cluster_m})"
         )
+    check_persistent_n_tiles(persistent_n_tiles, N, tile_n, cluster_n, 1, True)
     out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
     if out_dtype is None:
         raise RuntimeError(
@@ -420,8 +425,12 @@ def run_compute_ptpc_gemm_a8_gfx1250(
     cluster_m = resolve_cluster_m(M, tile_m, cluster_m)
 
     k_blocks = K // SCALE_BLOCK_SIZE
-    # A reads (K/128, M) at stride M, B (N/128, K/128): one buffer serves both.
-    unit = _unit_e8m0(XQ.device, max(k_blocks * M, (N // SCALE_BLOCK_SIZE) * k_blocks))
+    # A reads (K/128, M), B (N/128, K/128): one buffer serves both. Every byte is the
+    # same, so A's rows may start on cache lines whatever M is.
+    a_stride = (M + 127) // 128 * 128
+    unit = _unit_e8m0(
+        XQ.device, max(k_blocks * a_stride, (N // SCALE_BLOCK_SIZE) * k_blocks)
+    )
     specialization = (
         tile_m,
         tile_n,
@@ -436,7 +445,7 @@ def run_compute_ptpc_gemm_a8_gfx1250(
         SCALE_BLOCK_SIZE,
         1,  # split_k
         False,  # a_preshuffle
-        1,  # persistent_n_tiles
+        persistent_n_tiles,
         False,  # fused_splitk
         False,  # a_scale_preshuffled
         compute_kernel_k_tiles_class(num_k_tiles),
@@ -455,7 +464,7 @@ def run_compute_ptpc_gemm_a8_gfx1250(
         stream,
         N,
         K,
-        M,  # stride_ascale_k
+        a_stride,  # stride_ascale_k
         XQ.stride(0),
         Out.stride(0),
         _ptr_arg(sa),
