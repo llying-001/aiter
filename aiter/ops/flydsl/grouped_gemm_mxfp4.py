@@ -173,8 +173,6 @@ def flydsl_grouped_gemm_a8w4_masked(
     packed_expert_map=0,
     w_pad_n=0,
     w_pad_k=0,
-    short_tiles=0,
-    task_counter=None,
 ):
     """Launch a contiguous-M grouped GEMM, optionally with persistent workers.
 
@@ -185,10 +183,6 @@ def flydsl_grouped_gemm_a8w4_masked(
     loads of the next, which takes more LDS where both do not fit side by side. 3
     chains the tiles: the loads of a tile start while the one before it finishes.
     w_pad_n / w_pad_k: rows / columns each expert's weights hold past N / K.
-    short_tiles: tiles compute their valid rows only, in steps of this many blocks of
-    16 rows; 0 computes tile_m rows whatever the tile holds. Needs m_warp=1.
-    task_counter: one int32, 0 at every launch. The workers take their tasks from it
-    instead of a fixed share each. Needs persistent_lookahead=2.
     Preshuffled MXFP4 A uses logical (M/16, K/128, 4, 16, 32) tiles, with the
     innermost 32 FP4 values packed into 16 bytes.
     """
@@ -361,10 +355,6 @@ def flydsl_grouped_gemm_a8w4_masked(
                 f"keep the scale plane cache-line aligned, got N={N}"
             )
     ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
-    if task_counter is not None:
-        if enable_ep_scatter or persistent_lookahead != 2:
-            raise ValueError("a task counter needs persistent_lookahead=2 and no EP")
-        ep_row_map_tensor = task_counter  # the pointer the EP scatter would take
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # True and 1 differ, so each has one type whatever the caller passed.
     gemm_spec = (
@@ -424,8 +414,6 @@ def flydsl_grouped_gemm_a8w4_masked(
         persistent_lookahead,
         int(w_pad_n),
         int(w_pad_k),
-        int(short_tiles),
-        int(task_counter is not None),
     )
     _run_compiled(
         launch_gemm_a8w4_tdm_ep() if enable_ep_scatter else launch_gemm_a8w4_tdm,
